@@ -1,0 +1,1092 @@
+import { randomUUID } from 'node:crypto';
+import { Types } from 'mongoose';
+import { hashPassword, verifyDummyPassword, verifyPassword } from '@/lib/auth/password.utils';
+import {
+  decryptRecoveryPayload,
+  deriveRecoveryEncryptionKey,
+  encryptRecoveryPayload,
+  generateCsrfToken,
+  generateRefreshToken,
+  hashIdempotencyKey,
+  hashRefreshToken,
+  parseDurationToMs,
+  signAccessToken,
+  validateIdempotencyKey,
+} from '@/lib/auth/token.utils';
+import type { AppEnv } from '@/lib/config/env';
+import { toUserPublicDto } from '@/lib/users/user.mapper';
+import { AppError } from '@/lib/utils/AppError';
+import type {
+  ChangePasswordInput,
+  LoginInput,
+  RegisterInput,
+} from '@/lib/validation/auth.validation';
+import type { IRefreshRecovery } from '@/models/refresh-recovery.model';
+import type { ISession } from '@/models/session.model';
+import { UserModel, normalizeEmail, type IUser } from '@/models/user.model';
+import { RefreshRecoveryRepository } from '@/repositories/refresh-recovery.repository';
+import { SessionRepository } from '@/repositories/session.repository';
+import type { UserPublicDto } from '@/types/api';
+import { AuditLogService } from './audit-log.service';
+
+export interface EmailVerificationHook {
+  onUserRegistered(user: UserPublicDto): Promise<void>;
+}
+
+const noopEmailVerificationHook: EmailVerificationHook = {
+  onUserRegistered: () => Promise.resolve(),
+};
+
+export interface RequestMetaContext {
+  ipAddress: string | null;
+  userAgent: string | null;
+}
+
+export interface RefreshOptions {
+  idempotencyKey?: string | undefined;
+}
+
+export interface IssuedAuthTokens {
+  accessToken: string;
+  refreshToken: string;
+  csrfToken: string;
+  rememberMe: boolean;
+}
+
+export interface AuthSessionResult {
+  user: UserPublicDto;
+  tokens: IssuedAuthTokens;
+  recovered?: boolean;
+}
+
+export interface RegisterResult {
+  user: UserPublicDto;
+  verificationRequired: true;
+}
+
+interface InFlightRefreshEntry {
+  idempotencyKey: string | null;
+  promise: Promise<AuthSessionResult>;
+}
+
+const NON_REMEMBER_ME_MAX_TTL_MS = 24 * 60 * 60 * 1000;
+const IN_FLIGHT_POLL_INTERVAL_MS = 25;
+const IN_FLIGHT_POLL_MAX_ATTEMPTS = 12;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function isDuplicateKeyError(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    'code' in err &&
+    (err as { code?: unknown }).code === 11000
+  );
+}
+
+export class AuthService {
+  private readonly inFlightRefreshes = new Map<string, InFlightRefreshEntry>();
+
+  constructor(
+    private readonly env: AppEnv,
+    private readonly sessionRepo = new SessionRepository(),
+    private readonly auditService = new AuditLogService(),
+    private readonly verificationHook: EmailVerificationHook = noopEmailVerificationHook,
+    private readonly recoveryRepo = new RefreshRecoveryRepository(),
+  ) {}
+
+  private computeSessionExpiry(now: Date, rememberMe: boolean): Date {
+    const configuredTtlMs = parseDurationToMs(this.env.REFRESH_TOKEN_EXPIRES_IN);
+    const effectiveTtlMs = rememberMe
+      ? configuredTtlMs
+      : Math.min(configuredTtlMs, NON_REMEMBER_ME_MAX_TTL_MS);
+    return new Date(now.getTime() + effectiveTtlMs);
+  }
+
+  private computeBoundIdempotencyHash(session: ISession, validatedIdemKey: string): string {
+    return hashIdempotencyKey(
+      validatedIdemKey,
+      {
+        userId: session.userId.toString(),
+        sourceSessionId: session._id.toString(),
+        familyId: session.familyId,
+      },
+      this.env.REFRESH_TOKEN_SECRET,
+    );
+  }
+
+  async issueSessionForUser(
+    user: IUser,
+    ctx: RequestMetaContext,
+    rememberMe = true,
+    auditAction = 'AUTH_LOGIN_SUCCESS',
+  ): Promise<AuthSessionResult> {
+    const now = new Date();
+    const sessionId = new Types.ObjectId();
+    const familyId = randomUUID();
+    const rawRefreshToken = generateRefreshToken();
+    const refreshTokenHash = hashRefreshToken(rawRefreshToken, this.env.REFRESH_TOKEN_SECRET);
+    const expiresAt = this.computeSessionExpiry(now, rememberMe);
+
+    await this.sessionRepo.create({
+      sessionId,
+      userId: user._id,
+      refreshTokenHash,
+      familyId,
+      expiresAt,
+      ipAddress: ctx.ipAddress,
+      userAgent: ctx.userAgent,
+    });
+
+    const accessToken = signAccessToken(
+      {
+        userId: user._id.toString(),
+        sessionId: sessionId.toString(),
+        tokenVersion: user.tokenVersion,
+        role: user.role,
+      },
+      this.env,
+    );
+    const csrfToken = generateCsrfToken();
+
+    await this.auditService.record({
+      actorUserId: user._id,
+      action: auditAction,
+      targetType: 'Session',
+      targetId: sessionId.toString(),
+      metadata: { familyId, rememberMe },
+      ipAddress: ctx.ipAddress,
+      userAgent: ctx.userAgent,
+    });
+
+    return {
+      user: toUserPublicDto(user),
+      tokens: {
+        accessToken,
+        refreshToken: rawRefreshToken,
+        csrfToken,
+        rememberMe,
+      },
+    };
+  }
+
+  async register(input: RegisterInput, ctx: RequestMetaContext): Promise<RegisterResult> {
+    const normalizedEmail = normalizeEmail(input.email);
+
+    const existing = await UserModel.findOne({ email: normalizedEmail }).select('_id').lean();
+    if (existing) {
+      throw new AppError(409, 'EMAIL_ALREADY_EXISTS', 'An account with this email already exists.');
+    }
+
+    const passwordHash = await hashPassword(input.password);
+
+    let createdUser;
+    try {
+      createdUser = await UserModel.create({
+        name: input.name.trim(),
+        email: normalizedEmail,
+        passwordHash,
+        role: 'member',
+        accountStatus: 'pending_verification',
+        emailVerified: false,
+      });
+    } catch (err) {
+      if (isDuplicateKeyError(err)) {
+        throw new AppError(
+          409,
+          'EMAIL_ALREADY_EXISTS',
+          'An account with this email already exists.',
+        );
+      }
+      throw err;
+    }
+
+    const userDto = toUserPublicDto(createdUser);
+
+    await this.auditService.record({
+      actorUserId: createdUser._id,
+      action: 'AUTH_REGISTER_SUCCESS',
+      targetType: 'User',
+      targetId: createdUser._id.toString(),
+      metadata: {
+        role: createdUser.role,
+        accountStatus: createdUser.accountStatus,
+      },
+      ipAddress: ctx.ipAddress,
+      userAgent: ctx.userAgent,
+    });
+
+    await this.verificationHook.onUserRegistered(userDto);
+
+    return {
+      user: userDto,
+      verificationRequired: true,
+    };
+  }
+
+  async login(input: LoginInput, ctx: RequestMetaContext): Promise<AuthSessionResult> {
+    const normalizedEmail = normalizeEmail(input.email);
+    const user = await UserModel.findOne({ email: normalizedEmail }).select('+passwordHash');
+
+    if (!user) {
+      await verifyDummyPassword(input.password);
+      await this.auditService.record({
+        actorUserId: null,
+        action: 'AUTH_LOGIN_FAILED',
+        targetType: 'User',
+        targetId: null,
+        metadata: { reason: 'invalid_credentials' },
+        ipAddress: ctx.ipAddress,
+        userAgent: ctx.userAgent,
+      });
+      throw new AppError(401, 'INVALID_CREDENTIALS', 'Invalid email or password.');
+    }
+
+    const passwordValid = await verifyPassword(user.passwordHash, input.password);
+    if (!passwordValid) {
+      await this.auditService.record({
+        actorUserId: user._id,
+        action: 'AUTH_LOGIN_FAILED',
+        targetType: 'User',
+        targetId: user._id.toString(),
+        metadata: { reason: 'invalid_credentials' },
+        ipAddress: ctx.ipAddress,
+        userAgent: ctx.userAgent,
+      });
+      throw new AppError(401, 'INVALID_CREDENTIALS', 'Invalid email or password.');
+    }
+
+    if (user.accountStatus === 'suspended') {
+      await this.auditService.record({
+        actorUserId: user._id,
+        action: 'AUTH_LOGIN_BLOCKED',
+        targetType: 'User',
+        targetId: user._id.toString(),
+        metadata: { reason: 'account_suspended' },
+        ipAddress: ctx.ipAddress,
+        userAgent: ctx.userAgent,
+      });
+      throw new AppError(
+        403,
+        'ACCOUNT_SUSPENDED',
+        'Your account has been suspended. Please contact support.',
+      );
+    }
+
+    if (user.accountStatus === 'pending_verification' || !user.emailVerified) {
+      await this.auditService.record({
+        actorUserId: user._id,
+        action: 'AUTH_LOGIN_BLOCKED',
+        targetType: 'User',
+        targetId: user._id.toString(),
+        metadata: { reason: 'pending_verification' },
+        ipAddress: ctx.ipAddress,
+        userAgent: ctx.userAgent,
+      });
+      throw new AppError(
+        403,
+        'EMAIL_VERIFICATION_REQUIRED',
+        'Please verify your email address before logging in.',
+      );
+    }
+
+    return this.issueSessionForUser(user.toObject(), ctx, input.rememberMe, 'AUTH_LOGIN_SUCCESS');
+  }
+
+  async refresh(
+    rawRefreshToken: string | undefined,
+    ctx: RequestMetaContext,
+    options: RefreshOptions = {},
+  ): Promise<AuthSessionResult> {
+    if (!rawRefreshToken || rawRefreshToken.trim().length < 16) {
+      throw new AppError(401, 'REFRESH_TOKEN_MISSING', 'Refresh token is missing or invalid.');
+    }
+
+    const validatedIdemKey =
+      options.idempotencyKey !== undefined
+        ? validateIdempotencyKey(options.idempotencyKey)
+        : undefined;
+
+    const tokenHash = hashRefreshToken(rawRefreshToken, this.env.REFRESH_TOKEN_SECRET);
+    const inFlight = this.inFlightRefreshes.get(tokenHash);
+
+    if (inFlight) {
+      if (validatedIdemKey !== undefined && inFlight.idempotencyKey === validatedIdemKey) {
+        return inFlight.promise;
+      }
+      throw new AppError(
+        401,
+        'REFRESH_IN_PROGRESS',
+        'Session refresh is already in progress. Please use the latest session.',
+      );
+    }
+
+    const executionPromise = this.executeRefresh(tokenHash, validatedIdemKey, ctx);
+    this.inFlightRefreshes.set(tokenHash, {
+      idempotencyKey: validatedIdemKey ?? null,
+      promise: executionPromise,
+    });
+
+    try {
+      return await executionPromise;
+    } finally {
+      this.inFlightRefreshes.delete(tokenHash);
+    }
+  }
+
+  private async executeRefresh(
+    tokenHash: string,
+    validatedIdemKey: string | undefined,
+    ctx: RequestMetaContext,
+  ): Promise<AuthSessionResult> {
+    const now = new Date();
+    const initialSession = await this.sessionRepo.findByRefreshTokenHash(tokenHash);
+    if (!initialSession) {
+      throw new AppError(401, 'INVALID_REFRESH_TOKEN', 'Refresh session is invalid.');
+    }
+
+    const boundIdemKeyHash =
+      validatedIdemKey !== undefined
+        ? this.computeBoundIdempotencyHash(initialSession, validatedIdemKey)
+        : null;
+
+    if (initialSession.rotationStatus === 'active' && initialSession.revokedAt === null) {
+      if (initialSession.expiresAt <= now) {
+        throw new AppError(401, 'REFRESH_TOKEN_EXPIRED', 'Refresh session has expired.');
+      }
+
+      const nextSessionId = new Types.ObjectId();
+      const leaseExpiresAt = new Date(now.getTime() + this.env.REFRESH_ROTATION_LEASE_MS);
+      const claimed = await this.sessionRepo.claimActiveForRotation(
+        tokenHash,
+        nextSessionId,
+        now,
+        leaseExpiresAt,
+        boundIdemKeyHash,
+      );
+
+      if (claimed) {
+        return this.performRotation(claimed, nextSessionId, boundIdemKeyHash, now, ctx);
+      }
+
+      const refreshedView = await this.sessionRepo.findByRefreshTokenHash(tokenHash);
+      if (!refreshedView) {
+        throw new AppError(401, 'INVALID_REFRESH_TOKEN', 'Refresh session is invalid.');
+      }
+      return this.handleNonActiveSession(
+        refreshedView,
+        tokenHash,
+        boundIdemKeyHash,
+        new Date(),
+        ctx,
+      );
+    }
+
+    return this.handleNonActiveSession(initialSession, tokenHash, boundIdemKeyHash, now, ctx);
+  }
+
+  private async performRotation(
+    claimedSession: ISession,
+    nextSessionId: Types.ObjectId,
+    boundIdemKeyHash: string | null,
+    now: Date,
+    ctx: RequestMetaContext,
+  ): Promise<AuthSessionResult> {
+    let user;
+    try {
+      user = await UserModel.findById(claimedSession.userId);
+    } catch (err) {
+      await this.sessionRepo.rollbackClaim(claimedSession._id, nextSessionId);
+      throw err;
+    }
+
+    if (!user) {
+      await this.sessionRepo.revokeFamily(claimedSession.familyId, now);
+      await this.recoveryRepo.deleteByFamilyId(claimedSession.familyId);
+      throw new AppError(401, 'INVALID_REFRESH_TOKEN', 'Account no longer exists.');
+    }
+
+    if (user.accountStatus === 'suspended') {
+      await this.sessionRepo.revokeFamily(claimedSession.familyId, now);
+      await this.recoveryRepo.deleteByFamilyId(claimedSession.familyId);
+      await this.auditService.record({
+        actorUserId: user._id,
+        action: 'AUTH_REFRESH_BLOCKED',
+        targetType: 'User',
+        targetId: user._id.toString(),
+        metadata: { reason: 'account_suspended', familyId: claimedSession.familyId },
+        ipAddress: ctx.ipAddress,
+        userAgent: ctx.userAgent,
+      });
+      throw new AppError(403, 'ACCOUNT_SUSPENDED', 'Your account has been suspended.');
+    }
+
+    if (user.accountStatus !== 'active') {
+      await this.sessionRepo.revokeFamily(claimedSession.familyId, now);
+      await this.recoveryRepo.deleteByFamilyId(claimedSession.familyId);
+      throw new AppError(403, 'ACCOUNT_INACTIVE', 'Account is not active.');
+    }
+
+    if (user.passwordChangedAt && claimedSession.createdAt < user.passwordChangedAt) {
+      await this.sessionRepo.revokeFamily(claimedSession.familyId, now);
+      await this.recoveryRepo.deleteByFamilyId(claimedSession.familyId);
+      throw new AppError(401, 'SESSION_REVOKED', 'Session invalidated due to password change.');
+    }
+
+    const configuredFullTtlMs = parseDurationToMs(this.env.REFRESH_TOKEN_EXPIRES_IN);
+    const originalTtlMs = claimedSession.expiresAt.getTime() - claimedSession.createdAt.getTime();
+    const rememberMe = originalTtlMs >= configuredFullTtlMs - 5000;
+
+    const newRawRefreshToken = generateRefreshToken();
+    const newRefreshTokenHash = hashRefreshToken(newRawRefreshToken, this.env.REFRESH_TOKEN_SECRET);
+    const newExpiresAt = this.computeSessionExpiry(now, rememberMe);
+
+    if (boundIdemKeyHash !== null) {
+      const recoveryKey = deriveRecoveryEncryptionKey(this.env);
+      const encrypted = encryptRecoveryPayload(
+        { refreshToken: newRawRefreshToken, rememberMe },
+        {
+          userId: user._id.toString(),
+          sourceSessionId: claimedSession._id.toString(),
+          targetSessionId: nextSessionId.toString(),
+          familyId: claimedSession.familyId,
+          idempotencyKeyHash: boundIdemKeyHash,
+        },
+        recoveryKey,
+      );
+      const recoveryExpiresAt = new Date(
+        Math.min(newExpiresAt.getTime(), now.getTime() + this.env.REFRESH_RECOVERY_TTL_MS),
+      );
+
+      try {
+        await this.recoveryRepo.create({
+          userId: user._id,
+          sourceSessionId: claimedSession._id,
+          targetSessionId: nextSessionId,
+          familyId: claimedSession.familyId,
+          idempotencyKeyHash: boundIdemKeyHash,
+          encryptedCiphertext: encrypted.encryptedCiphertext,
+          encryptedIv: encrypted.encryptedIv,
+          encryptedAuthTag: encrypted.encryptedAuthTag,
+          expiresAt: recoveryExpiresAt,
+        });
+      } catch (err) {
+        await this.sessionRepo.rollbackClaim(claimedSession._id, nextSessionId);
+        throw err;
+      }
+    }
+
+    try {
+      await this.sessionRepo.create({
+        sessionId: nextSessionId,
+        userId: user._id,
+        refreshTokenHash: newRefreshTokenHash,
+        familyId: claimedSession.familyId,
+        expiresAt: newExpiresAt,
+        ipAddress: ctx.ipAddress,
+        userAgent: ctx.userAgent,
+      });
+    } catch (err) {
+      if (boundIdemKeyHash !== null) {
+        await this.recoveryRepo.deleteBySourceSessionId(claimedSession._id).catch(() => undefined);
+      }
+      await this.sessionRepo.rollbackClaim(claimedSession._id, nextSessionId);
+      throw err;
+    }
+
+    const finalized = await this.sessionRepo.completeRotation(claimedSession._id, nextSessionId);
+    if (!finalized) {
+      await this.sessionRepo.revokeOrphanedSessionById(nextSessionId, new Date());
+      await this.recoveryRepo.deleteBySourceSessionId(claimedSession._id).catch(() => undefined);
+      throw new AppError(401, 'SESSION_REVOKED', 'Refresh session has been revoked.');
+    }
+
+    await this.recoveryRepo.deleteByTargetSessionId(claimedSession._id).catch(() => undefined);
+
+    const accessToken = signAccessToken(
+      {
+        userId: user._id.toString(),
+        sessionId: nextSessionId.toString(),
+        tokenVersion: user.tokenVersion,
+        role: user.role,
+      },
+      this.env,
+    );
+    const csrfToken = generateCsrfToken();
+
+    return {
+      user: toUserPublicDto(user),
+      tokens: {
+        accessToken,
+        refreshToken: newRawRefreshToken,
+        csrfToken,
+        rememberMe,
+      },
+    };
+  }
+
+  private async handleNonActiveSession(
+    session: ISession,
+    tokenHash: string,
+    boundIdemKeyHash: string | null,
+    now: Date,
+    ctx: RequestMetaContext,
+  ): Promise<AuthSessionResult> {
+    if (session.rotationStatus === 'rotating') {
+      return this.handleRotatingSession(session, tokenHash, boundIdemKeyHash, now, ctx);
+    }
+
+    if (session.rotationStatus === 'revoked') {
+      throw new AppError(401, 'SESSION_REVOKED', 'Refresh session has been revoked.');
+    }
+
+    if (
+      session.rotationStatus === 'rotated' ||
+      (session.revokedAt !== null && session.replacedBySessionId !== null)
+    ) {
+      if (boundIdemKeyHash !== null) {
+        const recovery = await this.recoveryRepo.findValidBySourceAndKey(
+          session._id,
+          boundIdemKeyHash,
+          now,
+        );
+        if (
+          recovery &&
+          session.replacedBySessionId &&
+          session.replacedBySessionId.equals(recovery.targetSessionId)
+        ) {
+          return this.recoverRotationFromRecord(session, recovery, boundIdemKeyHash, now, ctx);
+        }
+      }
+
+      return this.triggerReplayRevocation(session, now, ctx);
+    }
+
+    if (session.revokedAt !== null) {
+      throw new AppError(401, 'SESSION_REVOKED', 'Refresh session has been revoked.');
+    }
+
+    throw new AppError(401, 'REFRESH_TOKEN_EXPIRED', 'Refresh session has expired.');
+  }
+
+  private async handleRotatingSession(
+    initialRotating: ISession,
+    tokenHash: string,
+    boundIdemKeyHash: string | null,
+    now: Date,
+    ctx: RequestMetaContext,
+  ): Promise<AuthSessionResult> {
+    let current = initialRotating;
+
+    if (boundIdemKeyHash !== null && current.rotationIdempotencyKeyHash === boundIdemKeyHash) {
+      const immediate = await this.tryImmediateInFlightRecovery(
+        current,
+        boundIdemKeyHash,
+        now,
+        ctx,
+      );
+      if (immediate) {
+        return immediate;
+      }
+
+      const initialLeaseActive =
+        current.rotationLeaseExpiresAt !== null && current.rotationLeaseExpiresAt > now;
+
+      if (initialLeaseActive) {
+        for (let attempt = 0; attempt < IN_FLIGHT_POLL_MAX_ATTEMPTS; attempt++) {
+          await sleep(IN_FLIGHT_POLL_INTERVAL_MS);
+          const checkNow = new Date();
+          const latest = await this.sessionRepo.findByRefreshTokenHash(tokenHash);
+          if (!latest) {
+            throw new AppError(401, 'INVALID_REFRESH_TOKEN', 'Refresh session is invalid.');
+          }
+          current = latest;
+
+          if (latest.rotationStatus === 'rotated') {
+            const recovery = await this.recoveryRepo.findValidBySourceAndKey(
+              latest._id,
+              boundIdemKeyHash,
+              checkNow,
+            );
+            if (
+              recovery &&
+              latest.replacedBySessionId &&
+              latest.replacedBySessionId.equals(recovery.targetSessionId)
+            ) {
+              return this.recoverRotationFromRecord(
+                latest,
+                recovery,
+                boundIdemKeyHash,
+                checkNow,
+                ctx,
+              );
+            }
+            return this.triggerReplayRevocation(latest, checkNow, ctx);
+          }
+
+          if (latest.rotationStatus === 'revoked') {
+            throw new AppError(401, 'SESSION_REVOKED', 'Refresh session has been revoked.');
+          }
+
+          if (latest.rotationStatus === 'active') {
+            const nextSessionId = new Types.ObjectId();
+            const leaseExpiresAt = new Date(
+              checkNow.getTime() + this.env.REFRESH_ROTATION_LEASE_MS,
+            );
+            const claimed = await this.sessionRepo.claimActiveForRotation(
+              tokenHash,
+              nextSessionId,
+              checkNow,
+              leaseExpiresAt,
+              boundIdemKeyHash,
+            );
+            if (claimed) {
+              return this.performRotation(claimed, nextSessionId, boundIdemKeyHash, checkNow, ctx);
+            }
+          }
+
+          const recovered = await this.tryImmediateInFlightRecovery(
+            latest,
+            boundIdemKeyHash,
+            checkNow,
+            ctx,
+          );
+          if (recovered) {
+            return recovered;
+          }
+        }
+      }
+    }
+
+    const checkNow = new Date();
+    const leaseActive =
+      current.rotationLeaseExpiresAt !== null && current.rotationLeaseExpiresAt > checkNow;
+
+    if (leaseActive) {
+      throw new AppError(
+        401,
+        'REFRESH_IN_PROGRESS',
+        'Session refresh is already in progress. Please use the latest session.',
+      );
+    }
+
+    const recoveryLeaseExpiresAt = new Date(
+      checkNow.getTime() + this.env.REFRESH_ROTATION_LEASE_MS,
+    );
+    const staleClaim = await this.sessionRepo.claimStaleRotationForRecovery(
+      current._id,
+      current.replacedBySessionId,
+      checkNow,
+      recoveryLeaseExpiresAt,
+    );
+
+    if (!staleClaim) {
+      throw new AppError(
+        401,
+        'REFRESH_IN_PROGRESS',
+        'Session refresh is already in progress. Please use the latest session.',
+      );
+    }
+
+    const hasExistingRecovery = await this.recoveryRepo.existsAnyForSourceSession(staleClaim._id);
+    const existingTargetSession = staleClaim.replacedBySessionId
+      ? await this.sessionRepo.findById(staleClaim.replacedBySessionId)
+      : null;
+
+    if (hasExistingRecovery) {
+      if (boundIdemKeyHash !== null && staleClaim.rotationIdempotencyKeyHash === boundIdemKeyHash) {
+        const immediate = await this.tryImmediateInFlightRecovery(
+          staleClaim,
+          boundIdemKeyHash,
+          checkNow,
+          ctx,
+        );
+        if (immediate) {
+          return immediate;
+        }
+        if (existingTargetSession) {
+          return this.triggerReplayRevocation(staleClaim, checkNow, ctx);
+        }
+      } else if (
+        staleClaim.rotationIdempotencyKeyHash !== null &&
+        staleClaim.rotationIdempotencyKeyHash !== boundIdemKeyHash
+      ) {
+        return this.triggerReplayRevocation(staleClaim, checkNow, ctx);
+      }
+    }
+
+    if (existingTargetSession) {
+      if (existingTargetSession.rotationStatus === 'active') {
+        await this.sessionRepo.revokeOrphanedSessionById(existingTargetSession._id, checkNow);
+      } else {
+        return this.triggerReplayRevocation(staleClaim, checkNow, ctx);
+      }
+    }
+
+    await this.recoveryRepo.deleteBySourceSessionId(staleClaim._id);
+
+    const nextSessionId = new Types.ObjectId();
+    const freshLeaseExpiresAt = new Date(checkNow.getTime() + this.env.REFRESH_ROTATION_LEASE_MS);
+    const rebound = await this.sessionRepo.rebindStaleRotationForRetry(
+      staleClaim._id,
+      staleClaim.replacedBySessionId,
+      nextSessionId,
+      checkNow,
+      freshLeaseExpiresAt,
+      boundIdemKeyHash,
+    );
+
+    if (!rebound) {
+      throw new AppError(
+        401,
+        'REFRESH_IN_PROGRESS',
+        'Session refresh is already in progress. Please use the latest session.',
+      );
+    }
+
+    await this.auditService.record({
+      actorUserId: rebound.userId,
+      action: 'AUTH_REFRESH_STALE_RECOVERED',
+      targetType: 'Session',
+      targetId: rebound._id.toString(),
+      metadata: { familyId: rebound.familyId, orphanTargetMissing: !existingTargetSession },
+      ipAddress: ctx.ipAddress,
+      userAgent: ctx.userAgent,
+    });
+
+    return this.performRotation(rebound, nextSessionId, boundIdemKeyHash, checkNow, ctx);
+  }
+
+  private async tryImmediateInFlightRecovery(
+    rotatingSession: ISession,
+    boundIdemKeyHash: string,
+    now: Date,
+    ctx: RequestMetaContext,
+  ): Promise<AuthSessionResult | null> {
+    if (!rotatingSession.replacedBySessionId) {
+      return null;
+    }
+
+    const recovery = await this.recoveryRepo.findValidBySourceAndKey(
+      rotatingSession._id,
+      boundIdemKeyHash,
+      now,
+    );
+    if (!recovery || !rotatingSession.replacedBySessionId.equals(recovery.targetSessionId)) {
+      return null;
+    }
+
+    const targetExists = await this.sessionRepo.findById(recovery.targetSessionId);
+    if (!targetExists) {
+      return null;
+    }
+
+    return this.recoverRotationFromRecord(rotatingSession, recovery, boundIdemKeyHash, now, ctx);
+  }
+
+  private async recoverRotationFromRecord(
+    sourceSession: ISession,
+    recovery: IRefreshRecovery,
+    boundIdemKeyHash: string,
+    now: Date,
+    ctx: RequestMetaContext,
+  ): Promise<AuthSessionResult> {
+    const targetSession = await this.sessionRepo.findByIdWithHash(recovery.targetSessionId);
+    if (!targetSession || !targetSession.userId.equals(sourceSession.userId)) {
+      return this.triggerReplayRevocation(sourceSession, now, ctx);
+    }
+
+    if (targetSession.rotationStatus === 'revoked' || targetSession.revokedAt !== null) {
+      await this.recoveryRepo.deleteByFamilyId(sourceSession.familyId);
+      throw new AppError(401, 'SESSION_REVOKED', 'Refresh session has been revoked.');
+    }
+
+    if (targetSession.rotationStatus !== 'active') {
+      return this.triggerReplayRevocation(sourceSession, now, ctx);
+    }
+
+    if (targetSession.expiresAt <= now) {
+      await this.recoveryRepo.deleteBySourceSessionId(sourceSession._id);
+      throw new AppError(401, 'REFRESH_TOKEN_EXPIRED', 'Refresh session has expired.');
+    }
+
+    const user = await UserModel.findById(sourceSession.userId);
+    if (!user) {
+      await this.sessionRepo.revokeFamily(sourceSession.familyId, now);
+      await this.recoveryRepo.deleteByFamilyId(sourceSession.familyId);
+      throw new AppError(401, 'INVALID_REFRESH_TOKEN', 'Account no longer exists.');
+    }
+
+    if (user.accountStatus === 'suspended') {
+      await this.sessionRepo.revokeFamily(sourceSession.familyId, now);
+      await this.recoveryRepo.deleteByFamilyId(sourceSession.familyId);
+      await this.auditService.record({
+        actorUserId: user._id,
+        action: 'AUTH_REFRESH_BLOCKED',
+        targetType: 'User',
+        targetId: user._id.toString(),
+        metadata: { reason: 'account_suspended', familyId: sourceSession.familyId },
+        ipAddress: ctx.ipAddress,
+        userAgent: ctx.userAgent,
+      });
+      throw new AppError(403, 'ACCOUNT_SUSPENDED', 'Your account has been suspended.');
+    }
+
+    if (user.accountStatus !== 'active') {
+      await this.sessionRepo.revokeFamily(sourceSession.familyId, now);
+      await this.recoveryRepo.deleteByFamilyId(sourceSession.familyId);
+      throw new AppError(403, 'ACCOUNT_INACTIVE', 'Account is not active.');
+    }
+
+    if (user.passwordChangedAt && targetSession.createdAt < user.passwordChangedAt) {
+      await this.sessionRepo.revokeFamily(sourceSession.familyId, now);
+      await this.recoveryRepo.deleteByFamilyId(sourceSession.familyId);
+      throw new AppError(401, 'SESSION_REVOKED', 'Session invalidated due to password change.');
+    }
+
+    const recoveryKey = deriveRecoveryEncryptionKey(this.env);
+    const decrypted = decryptRecoveryPayload(
+      {
+        encryptedCiphertext: recovery.encryptedCiphertext,
+        encryptedIv: recovery.encryptedIv,
+        encryptedAuthTag: recovery.encryptedAuthTag,
+      },
+      {
+        userId: user._id.toString(),
+        sourceSessionId: sourceSession._id.toString(),
+        targetSessionId: targetSession._id.toString(),
+        familyId: sourceSession.familyId,
+        idempotencyKeyHash: boundIdemKeyHash,
+      },
+      recoveryKey,
+    );
+
+    const expectedTargetHash = hashRefreshToken(
+      decrypted.refreshToken,
+      this.env.REFRESH_TOKEN_SECRET,
+    );
+    if (expectedTargetHash !== targetSession.refreshTokenHash) {
+      return this.triggerReplayRevocation(sourceSession, now, ctx);
+    }
+
+    if (sourceSession.rotationStatus === 'rotating') {
+      const finalized = await this.sessionRepo.completeRotation(
+        sourceSession._id,
+        targetSession._id,
+      );
+      if (!finalized) {
+        const freshSource = await this.sessionRepo.findById(sourceSession._id);
+        const freshTarget = await this.sessionRepo.findById(targetSession._id);
+        if (
+          freshSource?.rotationStatus === 'revoked' ||
+          !freshTarget ||
+          freshTarget.rotationStatus !== 'active'
+        ) {
+          await this.sessionRepo.revokeOrphanedSessionById(targetSession._id, now);
+          await this.recoveryRepo.deleteByFamilyId(sourceSession.familyId);
+          throw new AppError(401, 'SESSION_REVOKED', 'Refresh session has been revoked.');
+        }
+      }
+    }
+
+    await this.recoveryRepo.markRecovered(recovery._id, now);
+    await this.auditService.record({
+      actorUserId: user._id,
+      action: 'AUTH_REFRESH_RECOVERED',
+      targetType: 'Session',
+      targetId: targetSession._id.toString(),
+      metadata: {
+        familyId: sourceSession.familyId,
+        recoveryCount: recovery.recoveryCount + 1,
+      },
+      ipAddress: ctx.ipAddress,
+      userAgent: ctx.userAgent,
+    });
+
+    const accessToken = signAccessToken(
+      {
+        userId: user._id.toString(),
+        sessionId: targetSession._id.toString(),
+        tokenVersion: user.tokenVersion,
+        role: user.role,
+      },
+      this.env,
+    );
+    const csrfToken = generateCsrfToken();
+
+    return {
+      user: toUserPublicDto(user),
+      tokens: {
+        accessToken,
+        refreshToken: decrypted.refreshToken,
+        csrfToken,
+        rememberMe: decrypted.rememberMe,
+      },
+      recovered: true,
+    };
+  }
+
+  private async triggerReplayRevocation(
+    session: ISession,
+    now: Date,
+    ctx: RequestMetaContext,
+  ): Promise<never> {
+    const revokedCount = await this.sessionRepo.revokeFamily(session.familyId, now);
+    await this.recoveryRepo.deleteByFamilyId(session.familyId);
+    await this.auditService.record({
+      actorUserId: session.userId,
+      action: 'AUTH_REFRESH_REUSE_DETECTED',
+      targetType: 'Session',
+      targetId: session.familyId,
+      metadata: { familyId: session.familyId, revokedCount },
+      ipAddress: ctx.ipAddress,
+      userAgent: ctx.userAgent,
+    });
+    throw new AppError(
+      401,
+      'REFRESH_TOKEN_REUSED',
+      'Session invalidated for security reasons. Please log in again.',
+    );
+  }
+
+  async logout(
+    rawRefreshToken: string | undefined,
+    authenticatedUserId: string | undefined,
+    ctx: RequestMetaContext,
+  ): Promise<void> {
+    const now = new Date();
+    let actorId: Types.ObjectId | string | null = authenticatedUserId ?? null;
+    let targetSessionId: string | null = null;
+
+    if (rawRefreshToken && rawRefreshToken.trim().length >= 16) {
+      const tokenHash = hashRefreshToken(rawRefreshToken, this.env.REFRESH_TOKEN_SECRET);
+      const revoked = await this.sessionRepo.revokeByRefreshTokenHash(tokenHash, now);
+      if (revoked) {
+        actorId = revoked.userId;
+        targetSessionId = revoked._id.toString();
+        await this.recoveryRepo.deleteByFamilyId(revoked.familyId);
+      } else {
+        const existing = await this.sessionRepo.findByRefreshTokenHash(tokenHash);
+        if (existing) {
+          actorId = existing.userId;
+          targetSessionId = existing._id.toString();
+          await this.sessionRepo.revokeFamily(existing.familyId, now);
+          await this.recoveryRepo.deleteByFamilyId(existing.familyId);
+        }
+      }
+    }
+
+    if (actorId) {
+      await this.auditService.record({
+        actorUserId: actorId,
+        action: 'AUTH_LOGOUT',
+        targetType: 'Session',
+        targetId: targetSessionId,
+        metadata: {},
+        ipAddress: ctx.ipAddress,
+        userAgent: ctx.userAgent,
+      });
+    }
+  }
+
+  async logoutAll(userId: string, ctx: RequestMetaContext): Promise<void> {
+    const now = new Date();
+    const revokedCount = await this.sessionRepo.revokeAllForUser(userId, now);
+    await this.recoveryRepo.deleteByUserId(userId);
+    await UserModel.updateOne({ _id: userId }, { $inc: { tokenVersion: 1 } });
+
+    await this.auditService.record({
+      actorUserId: userId,
+      action: 'AUTH_LOGOUT_ALL',
+      targetType: 'User',
+      targetId: userId,
+      metadata: { revokedSessions: revokedCount },
+      ipAddress: ctx.ipAddress,
+      userAgent: ctx.userAgent,
+    });
+  }
+
+  async changePassword(
+    userId: string,
+    input: ChangePasswordInput,
+    ctx: RequestMetaContext,
+  ): Promise<AuthSessionResult> {
+    const user = await UserModel.findById(userId).select('+passwordHash');
+    if (!user) {
+      throw new AppError(404, 'USER_NOT_FOUND', 'User not found.');
+    }
+
+    const currentValid = await verifyPassword(user.passwordHash, input.currentPassword);
+    if (!currentValid) {
+      throw new AppError(401, 'INVALID_CREDENTIALS', 'Current password is incorrect.');
+    }
+
+    const now = new Date();
+    const newPasswordHash = await hashPassword(input.newPassword);
+    const updatedUser = await UserModel.findByIdAndUpdate(
+      user._id,
+      {
+        $set: { passwordHash: newPasswordHash, passwordChangedAt: now },
+        $inc: { tokenVersion: 1 },
+      },
+      { returnDocument: 'after' },
+    );
+    if (!updatedUser) {
+      throw new AppError(404, 'USER_NOT_FOUND', 'User not found.');
+    }
+
+    const revokedSessions = await this.sessionRepo.revokeAllForUser(user._id, now);
+    await this.recoveryRepo.deleteByUserId(user._id);
+
+    const sessionId = new Types.ObjectId();
+    const familyId = randomUUID();
+    const rawRefreshToken = generateRefreshToken();
+    const refreshTokenHash = hashRefreshToken(rawRefreshToken, this.env.REFRESH_TOKEN_SECRET);
+    const expiresAt = this.computeSessionExpiry(now, true);
+
+    await this.sessionRepo.create({
+      sessionId,
+      userId: updatedUser._id,
+      refreshTokenHash,
+      familyId,
+      expiresAt,
+      ipAddress: ctx.ipAddress,
+      userAgent: ctx.userAgent,
+    });
+
+    const accessToken = signAccessToken(
+      {
+        userId: updatedUser._id.toString(),
+        sessionId: sessionId.toString(),
+        tokenVersion: updatedUser.tokenVersion,
+        role: updatedUser.role,
+      },
+      this.env,
+    );
+    const csrfToken = generateCsrfToken();
+
+    await this.auditService.record({
+      actorUserId: updatedUser._id,
+      action: 'AUTH_PASSWORD_CHANGED',
+      targetType: 'User',
+      targetId: updatedUser._id.toString(),
+      metadata: { revokedSessions },
+      ipAddress: ctx.ipAddress,
+      userAgent: ctx.userAgent,
+    });
+
+    return {
+      user: toUserPublicDto(updatedUser.toObject()),
+      tokens: {
+        accessToken,
+        refreshToken: rawRefreshToken,
+        csrfToken,
+        rememberMe: true,
+      },
+    };
+  }
+}

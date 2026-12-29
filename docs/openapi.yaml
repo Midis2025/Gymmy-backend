@@ -1,0 +1,588 @@
+openapi: 3.1.0
+info:
+  title: Gymmy API
+  version: 0.2.0
+  description: |
+    HTTP API of the unified Gymmy Next.js 16 full-stack application.
+
+    The API is served by App Router Route Handlers under `src/app/api/v1/**` in the same
+    Next.js process that serves the admin UI. There is no separate Express service and no
+    port 4000; locally everything is reachable on http://localhost:3000.
+
+    All responses share the envelope { success, data | error, meta } and carry an
+    X-Request-Id header. Authentication uses HttpOnly cookies plus a double-submit CSRF
+    token; tokens are never returned in a body for storage by the client.
+servers:
+  - url: http://localhost:3000/api/v1
+    description: Local development and local production mode (npm run dev / npm start)
+  - url: https://gymmy-beta.vercel.app/api/v1
+    description: Vercel deployment (UI and API share this origin)
+tags:
+  - name: Health
+  - name: Authentication
+  - name: Setup
+  - name: Users
+  - name: Admin
+  - name: Invitations
+components:
+  securitySchemes:
+    accessCookieAuth:
+      type: apiKey
+      in: cookie
+      name: gymmy_access
+    refreshCookieAuth:
+      type: apiKey
+      in: cookie
+      name: gymmy_refresh
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    csrfHeader:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+  schemas:
+    ApiMeta:
+      type: object
+      required: [requestId, timestamp]
+      properties:
+        requestId:
+          type: string
+          format: uuid
+        timestamp:
+          type: string
+          format: date-time
+    ApiErrorResponse:
+      type: object
+      required: [success, error, meta]
+      properties:
+        success:
+          type: boolean
+          enum: [false]
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+            details:
+              type: array
+              items:
+                type: object
+                properties:
+                  field:
+                    type: string
+                  message:
+                    type: string
+        meta:
+          $ref: '#/components/schemas/ApiMeta'
+    UserPublicDto:
+      type: object
+      required:
+        [
+          id,
+          name,
+          email,
+          role,
+          accountStatus,
+          emailVerified,
+          fitnessLevel,
+          preferredEnvironment,
+          weeklyGoalSessions,
+          createdAt,
+        ]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+        role:
+          type: string
+          enum: [member, admin, super_admin]
+        accountStatus:
+          type: string
+          enum: [active, suspended, pending_verification]
+        emailVerified:
+          type: boolean
+        fitnessLevel:
+          type: string
+          enum: [Beginner, Intermediate, Advanced]
+        preferredEnvironment:
+          type: string
+          enum: [Gym, Home, Hybrid]
+        weeklyGoalSessions:
+          type: integer
+          minimum: 1
+          maximum: 7
+        createdAt:
+          type: string
+          format: date-time
+paths:
+  /health:
+    get:
+      tags: [Health]
+      summary: Service and database health check
+      responses:
+        '200':
+          description: Application and database healthy (or database not configured)
+        '503':
+          description: Database degraded or disconnected
+  /auth/csrf:
+    get:
+      tags: [Authentication]
+      summary: Issue a fresh CSRF double-submit cookie and token
+      responses:
+        '200':
+          description: CSRF token issued
+  /auth/setup-status:
+    get:
+      tags: [Setup]
+      summary: Report whether first-time Super Admin setup is still required
+      description: |
+        Unauthenticated. Returns { setupRequired, superAdminExists }. Exposes no user data.
+      responses:
+        '200':
+          description: Setup status
+        '503':
+          description: Database unreachable
+  /auth/initial-setup:
+    post:
+      tags: [Setup]
+      summary: Create the one and only super_admin account (first-time setup)
+      description: |
+        Unauthenticated but hard-gated. Requires an allowed Origin and a CSRF token
+        (csrfMode: required - fetch one from GET /auth/csrf first) and is rate limited.
+        The role is assigned server-side; any role supplied in the body is ignored.
+        Records the mandatory ADMIN_SUPER_ADMIN_INITIALIZED audit entry and issues a session
+        on success. Permanently closed with 409 once a super_admin exists; concurrent
+        attempts are resolved by the unique_single_super_admin_role partial unique index so
+        exactly one can win.
+      security:
+        - csrfHeader: []
+      responses:
+        '201':
+          description: Super admin created and signed in
+        '400':
+          description: Validation error
+        '403':
+          description: Disallowed Origin or missing/invalid CSRF token
+        '409':
+          description: A super_admin already exists - setup is permanently closed
+        '429':
+          description: Rate limit exceeded
+        '503':
+          description: Database or rate-limit counter unavailable
+  /auth/register:
+    post:
+      tags: [Authentication]
+      summary: Register a new member account (pending email verification)
+      description: |
+        Validates input, normalizes email, hashes password with Argon2id, assigns `member` role
+        server-side, and creates a `pending_verification` user. Rate-limited.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, email, password, confirmPassword]
+              properties:
+                name:
+                  type: string
+                  minLength: 2
+                  maxLength: 100
+                email:
+                  type: string
+                  format: email
+                  maxLength: 254
+                password:
+                  type: string
+                  minLength: 8
+                  maxLength: 128
+                confirmPassword:
+                  type: string
+      responses:
+        '201':
+          description: Member registered (pending verification)
+        '400':
+          description: Validation error or disallowed fields
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '409':
+          description: Email already exists
+        '429':
+          description: Rate limit exceeded
+  /auth/login:
+    post:
+      tags: [Authentication]
+      summary: Authenticate an active, verified account and issue HttpOnly cookies
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email, password]
+              properties:
+                email:
+                  type: string
+                  format: email
+                password:
+                  type: string
+                rememberMe:
+                  type: boolean
+                  default: true
+      responses:
+        '200':
+          description: Authenticated; sets gymmy_access, gymmy_refresh, and gymmy_csrf cookies
+        '401':
+          description: Invalid email or password
+        '403':
+          description: Account suspended or email verification required
+        '429':
+          description: Rate limit exceeded
+  /auth/refresh:
+    post:
+      tags: [Authentication]
+      summary: Rotate refresh token atomically with optional idempotent crash recovery
+      description: |
+        Rotates `gymmy_refresh` atomically. Clients may supply a high-entropy `Idempotency-Key`
+        (16-128 characters, `>= 6` distinct characters) reused only across retries of the same
+        logical refresh so network timeouts or process crashes recover safely without creating
+        duplicate replacement sessions or triggering false replay detection.
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: false
+          schema:
+            type: string
+            minLength: 16
+            maxLength: 128
+          description: Optional high-entropy client request identifier for safe retry/crash recovery
+      security:
+        - refreshCookieAuth: []
+          csrfHeader: []
+      responses:
+        '200':
+          description: Rotated tokens issued in cookies and CSRF token returned
+        '400':
+          description: Malformed, weak, or conflicting Idempotency-Key header (preserves existing cookies)
+        '401':
+          description: Missing, expired, in-progress (preserves cookies), invalid, or reused refresh token (revokes family on replay)
+        '403':
+          description: Invalid CSRF token, invalid origin, or suspended/inactive account
+        '429':
+          description: Rate limit exceeded
+  /auth/logout:
+    post:
+      tags: [Authentication]
+      summary: Revoke current refresh session (if present) and clear authentication cookies
+      security:
+        - refreshCookieAuth: []
+          csrfHeader: []
+      responses:
+        '200':
+          description: Cookies cleared (idempotent)
+        '403':
+          description: Invalid CSRF token when auth cookies are present
+  /auth/logout-all:
+    post:
+      tags: [Authentication]
+      summary: Revoke all active sessions and increment tokenVersion for the authenticated user
+      security:
+        - accessCookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      responses:
+        '200':
+          description: All sessions revoked and cookies cleared
+        '401':
+          description: Authentication required or token revoked
+        '403':
+          description: Invalid CSRF token or suspended/inactive account
+  /auth/change-password:
+    post:
+      tags: [Authentication]
+      summary: Change current password, revoke prior sessions, and rotate credentials
+      security:
+        - accessCookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Password updated and new session cookies issued
+        '401':
+          description: Current password invalid or unauthenticated
+  /users/profile:
+    get:
+      tags: [Users]
+      summary: Get authenticated user profile
+      security:
+        - accessCookieAuth: []
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Safe UserPublicDto
+    patch:
+      tags: [Users]
+      summary: Update permitted profile fields (never role or status)
+      security:
+        - accessCookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Profile updated
+        '400':
+          description: Validation error or disallowed field
+  /auth/me:
+    get:
+      tags: [Authentication]
+      summary: Retrieve the authenticated user's safe public profile
+      security:
+        - accessCookieAuth: []
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Safe user profile DTO
+        '401':
+          description: Unauthenticated, expired, invalid, or revoked token/session
+        '403':
+          description: Account suspended or inactive
+  /admin/overview:
+    get:
+      tags: [Admin]
+      summary: Retrieve live user/session overview metrics, recent audit activity, and Phase 2+ capability flags
+      security:
+        - accessCookieAuth: []
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Real database metrics and recent audit events
+        '401':
+          description: Authentication required
+        '403':
+          description: Admin or super_admin role required
+  /admin/users:
+    get:
+      tags: [Admin]
+      summary: Search, filter, and paginate users
+      security:
+        - accessCookieAuth: []
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Paginated list of AdminUserDto records
+        '401':
+          description: Authentication required
+        '403':
+          description: Admin or super_admin role required
+    post:
+      tags: [Admin]
+      summary: Create a member or admin user (super_admin only)
+      security:
+        - accessCookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      responses:
+        '201':
+          description: User created
+        '403':
+          description: Super-admin role required
+        '409':
+          description: Email already exists
+  /admin/users/{id}:
+    get:
+      tags: [Admin]
+      summary: Retrieve user detail
+      security:
+        - accessCookieAuth: []
+        - bearerAuth: []
+      responses:
+        '200':
+          description: User detail
+        '404':
+          description: User not found
+    patch:
+      tags: [Admin]
+      summary: Update user details (role changes super_admin only)
+      security:
+        - accessCookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      responses:
+        '200':
+          description: User updated
+        '403':
+          description: Insufficient role hierarchy or self-role change forbidden
+    delete:
+      tags: [Admin]
+      summary: Delete a non-super_admin account (super_admin only)
+      security:
+        - accessCookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      responses:
+        '200':
+          description: User deleted
+        '409':
+          description: Last active super_admin cannot be deleted
+  /admin/users/{id}/status:
+    patch:
+      tags: [Admin]
+      summary: Suspend or reactivate an account and revoke sessions on suspension
+      security:
+        - accessCookieAuth: []
+          csrfHeader: []
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Status updated
+        '403':
+          description: Forbidden target or self-action
+        '409':
+          description: Last active super_admin cannot be suspended
+  /admin/audit-logs:
+    get:
+      tags: [Admin]
+      summary: Query paginated administrative and security audit logs
+      security:
+        - accessCookieAuth: []
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Paginated audit logs
+        '403':
+          description: Admin or super_admin role required
+  /admin/invitations:
+    get:
+      tags: [Invitations]
+      summary: List administrator invitations
+      description: |
+        super_admin only. Invitation tokens are stored hashed and are never returned by this
+        endpoint; only metadata (email, status, expiry, timestamps) is exposed.
+      security:
+        - accessCookieAuth: []
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Invitation list without token material
+        '401':
+          description: Authentication required
+        '403':
+          description: super_admin role required
+    post:
+      tags: [Invitations]
+      summary: Invite a new administrator
+      description: |
+        super_admin only. Generates a single-use high-entropy token, stores only its hash, and
+        sets a 48-hour expiry. Returns 409 if a pending invitation or an account already exists
+        for the address.
+      security:
+        - accessCookieAuth: []
+        - bearerAuth: []
+        - csrfHeader: []
+      responses:
+        '201':
+          description: Invitation created
+        '403':
+          description: super_admin role required, or missing/invalid CSRF token
+        '409':
+          description: Pending invitation or existing account for this email
+  /admin/invitations/accept:
+    post:
+      tags: [Invitations]
+      summary: Accept an administrator invitation
+      description: |
+        Unauthenticated by design: the single-use invitation token is the credential. The
+        resulting role is assigned server-side (admin) and is never taken from the request body.
+        Acceptance is atomic, so two concurrent requests with the same token produce exactly one
+        account. Rate limited.
+      responses:
+        '201':
+          description: Administrator account created
+        '400':
+          description: Validation error
+        '401':
+          description: Unknown, already used, or expired invitation token
+        '429':
+          description: Rate limit exceeded
+        '503':
+          description: Database or rate-limit counter unavailable
+  /admin/invitations/{id}/resend:
+    post:
+      tags: [Invitations]
+      summary: Re-issue an invitation token
+      description: |
+        super_admin only. Rotates the stored token hash and extends the expiry, invalidating the
+        previously issued token.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - accessCookieAuth: []
+        - bearerAuth: []
+        - csrfHeader: []
+      responses:
+        '200':
+          description: Invitation re-issued
+        '403':
+          description: super_admin role required, or missing/invalid CSRF token
+        '404':
+          description: Invitation not found
+  /auth/forgot-password:
+    post:
+      tags: [Authentication]
+      summary: Not implemented (scheduled for Stage 4.2)
+      responses:
+        '501':
+          description: ROUTE_NOT_IMPLEMENTED
+  /auth/reset-password:
+    post:
+      tags: [Authentication]
+      summary: Not implemented (scheduled for Stage 4.2)
+      responses:
+        '501':
+          description: ROUTE_NOT_IMPLEMENTED
+  /auth/verify-email:
+    post:
+      tags: [Authentication]
+      summary: Not implemented (scheduled for Stage 4.2)
+      responses:
+        '501':
+          description: ROUTE_NOT_IMPLEMENTED
+  /auth/sessions:
+    get:
+      tags: [Authentication]
+      summary: Not implemented (scheduled for Stage 4.2)
+      responses:
+        '501':
+          description: ROUTE_NOT_IMPLEMENTED
+  /users/account:
+    delete:
+      tags: [Users]
+      summary: Not implemented (scheduled for Phase 2)
+      description: |
+        Authentication is still enforced before the 501 is returned, so an unauthenticated
+        caller receives 401 rather than learning that the route exists.
+      security:
+        - accessCookieAuth: []
+        - bearerAuth: []
+      responses:
+        '401':
+          description: Authentication required
+        '501':
+          description: ROUTE_NOT_IMPLEMENTED

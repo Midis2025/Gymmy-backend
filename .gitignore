@@ -1,0 +1,36 @@
+# Dependencies
+node_modules/
+
+# Build output
+.next/
+out/
+dist/
+build/
+coverage/
+
+# Environment files — never commit real credentials.
+# `.env.*` is a catch-all; the single negation below re-includes the placeholder template.
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Deployment
+.vercel/
+
+# Pre-migration Express/admin source, retained locally for reference only
+_migration_backup/
+
+# Generated TypeScript artefacts (recreated by `next build` / `next dev`)
+next-env.d.ts
+tsconfig.tsbuildinfo
+*.tsbuildinfo
+
+# OS cruft
+.DS_Store
+Thumbs.db

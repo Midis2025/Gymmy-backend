@@ -1,0 +1,330 @@
+import type { NextRequest } from 'next/server';
+import type { Logger } from 'pino';
+import { clearAuthCookies, setAuthCookies, setCsrfCookie } from '@/lib/auth/cookie.utils';
+import { generateCsrfToken } from '@/lib/auth/token.utils';
+import type { AppEnv } from '@/lib/config/env';
+import { nextSuccess } from '@/lib/http/apiResponse';
+import { createApiHandler, createOptionsHandler } from '@/lib/http/handler';
+import { getRequestCookie } from '@/lib/http/security';
+import { AppError } from '@/lib/utils/AppError';
+import {
+  changePasswordSchema,
+  initialSetupSchema,
+  loginSchema,
+  registerSchema,
+} from '@/lib/validation/auth.validation';
+import { RefreshRecoveryRepository } from '@/repositories/refresh-recovery.repository';
+import { SessionRepository } from '@/repositories/session.repository';
+import { AuditLogService } from '@/services/audit-log.service';
+import { AuthService, type EmailVerificationHook } from '@/services/auth.service';
+import {
+  inspectExistingSuperAdminState,
+  provisionInitialSuperAdminFromWeb,
+} from '@/services/super-admin-bootstrap.service';
+
+export interface AuthHandlerOverrides {
+  env?: AppEnv;
+  logger?: Logger;
+  verificationHook?: EmailVerificationHook;
+}
+
+const TERMINAL_REFRESH_ERROR_CODES = new Set([
+  'REFRESH_TOKEN_MISSING',
+  'INVALID_REFRESH_TOKEN',
+  'REFRESH_TOKEN_REUSED',
+  'SESSION_REVOKED',
+  'REFRESH_TOKEN_EXPIRED',
+  'ACCOUNT_SUSPENDED',
+  'ACCOUNT_INACTIVE',
+]);
+
+const authServiceByEnv = new WeakMap<AppEnv, AuthService>();
+
+function getAuthService(
+  env: AppEnv,
+  logger?: Logger,
+  verificationHook?: EmailVerificationHook,
+): AuthService {
+  if (!verificationHook) {
+    const cached = authServiceByEnv.get(env);
+    if (cached) return cached;
+  }
+  const sessionRepo = new SessionRepository();
+  const recoveryRepo = new RefreshRecoveryRepository();
+  const auditService = new AuditLogService(logger);
+  const service = new AuthService(env, sessionRepo, auditService, verificationHook, recoveryRepo);
+  if (!verificationHook) {
+    authServiceByEnv.set(env, service);
+  }
+  return service;
+}
+
+function extractIdempotencyKeyHeader(req: NextRequest): string | undefined {
+  const primary = req.headers.get('idempotency-key') ?? undefined;
+  const alt = req.headers.get('x-idempotency-key') ?? undefined;
+
+  if (primary !== undefined && alt !== undefined && primary.trim() !== alt.trim()) {
+    throw new AppError(
+      400,
+      'INVALID_IDEMPOTENCY_KEY',
+      'Conflicting Idempotency-Key and X-Idempotency-Key headers supplied.',
+    );
+  }
+
+  return primary ?? alt;
+}
+
+export function createAuthHandlers(overrides: AuthHandlerOverrides = {}) {
+  const OPTIONS = createOptionsHandler(overrides.env);
+
+  const getCsrf = createApiHandler(
+    {
+      requireDb: false,
+      envOverride: overrides.env,
+      loggerOverride: overrides.logger,
+    },
+    ({ requestId, env }) => {
+      const csrfToken = generateCsrfToken();
+      const res = nextSuccess(requestId, 200, { csrfToken });
+      setCsrfCookie(res, env, csrfToken);
+      return res;
+    },
+  );
+
+  const getSetupStatus = createApiHandler(
+    {
+      requireDb: true,
+      envOverride: overrides.env,
+      loggerOverride: overrides.logger,
+    },
+    async ({ requestId, env }) => {
+      if (!env.MONGODB_URI) {
+        throw new AppError(
+          503,
+          'DATABASE_NOT_CONFIGURED',
+          'Database connection is not configured.',
+        );
+      }
+      const state = await inspectExistingSuperAdminState();
+      const superAdminExists = state !== 'none';
+      return nextSuccess(requestId, 200, {
+        setupRequired: !superAdminExists,
+        superAdminExists,
+      });
+    },
+  );
+
+  const initialSetup = createApiHandler(
+    {
+      requireDb: true,
+      csrfMode: 'required',
+      rateLimit: (env) => ({
+        windowMs: env.AUTH_RATE_LIMIT_WINDOW_MS,
+        max: env.AUTH_RATE_LIMIT_MAX,
+        keyPrefix: 'auth-initial-setup',
+      }),
+      envOverride: overrides.env,
+      loggerOverride: overrides.logger,
+    },
+    async ({ requestId, env, logger, body, meta }) => {
+      const input = initialSetupSchema.parse(body);
+      const auditService = new AuditLogService(logger);
+      const createdUser = await provisionInitialSuperAdminFromWeb(env, input, meta, {
+        auditService,
+      });
+
+      const authService = getAuthService(env, logger, overrides.verificationHook);
+      const sessionResult = await authService.issueSessionForUser(
+        createdUser,
+        meta,
+        true,
+        'AUTH_LOGIN_SUCCESS',
+      );
+
+      const res = nextSuccess(requestId, 201, {
+        user: sessionResult.user,
+        csrfToken: sessionResult.tokens.csrfToken,
+      });
+      setAuthCookies(res, env, sessionResult.tokens);
+      res.headers.set('X-CSRF-Token', sessionResult.tokens.csrfToken);
+      return res;
+    },
+  );
+
+  const register = createApiHandler(
+    {
+      requireDb: true,
+      csrfMode: 'exempt',
+      rateLimit: (env) => ({
+        windowMs: env.AUTH_RATE_LIMIT_WINDOW_MS,
+        max: env.AUTH_RATE_LIMIT_MAX,
+        keyPrefix: 'auth-register',
+      }),
+      envOverride: overrides.env,
+      loggerOverride: overrides.logger,
+    },
+    async ({ requestId, env, logger, body, meta }) => {
+      const input = registerSchema.parse(body);
+      const authService = getAuthService(env, logger, overrides.verificationHook);
+      const result = await authService.register(input, meta);
+      return nextSuccess(requestId, 201, result);
+    },
+  );
+
+  const login = createApiHandler(
+    {
+      requireDb: true,
+      csrfMode: 'exempt',
+      rateLimit: (env) => ({
+        windowMs: env.AUTH_RATE_LIMIT_WINDOW_MS,
+        max: env.AUTH_RATE_LIMIT_MAX,
+        keyPrefix: 'auth-login',
+      }),
+      envOverride: overrides.env,
+      loggerOverride: overrides.logger,
+    },
+    async ({ requestId, env, logger, body, meta }) => {
+      const input = loginSchema.parse(body);
+      const authService = getAuthService(env, logger, overrides.verificationHook);
+      const result = await authService.login(input, meta);
+
+      const res = nextSuccess(requestId, 200, {
+        user: result.user,
+        csrfToken: result.tokens.csrfToken,
+      });
+      setAuthCookies(res, env, result.tokens);
+      res.headers.set('X-CSRF-Token', result.tokens.csrfToken);
+      return res;
+    },
+  );
+
+  const refresh = createApiHandler(
+    {
+      requireDb: true,
+      csrfMode: 'auto',
+      rateLimit: (env) => ({
+        windowMs: env.AUTH_RATE_LIMIT_WINDOW_MS,
+        max: Math.max(env.AUTH_RATE_LIMIT_MAX, env.AUTH_RATE_LIMIT_MAX * 2),
+        keyPrefix: 'auth-refresh',
+      }),
+      envOverride: overrides.env,
+      loggerOverride: overrides.logger,
+    },
+    async ({ req, requestId, env, logger, meta }) => {
+      const rawRefreshToken = getRequestCookie(req, env.REFRESH_COOKIE_NAME);
+      const idempotencyKey = extractIdempotencyKeyHeader(req);
+      const authService = getAuthService(env, logger, overrides.verificationHook);
+
+      try {
+        const result = await authService.refresh(rawRefreshToken, meta, { idempotencyKey });
+        const res = nextSuccess(requestId, 200, {
+          user: result.user,
+          csrfToken: result.tokens.csrfToken,
+        });
+        setAuthCookies(res, env, result.tokens);
+        res.headers.set('X-CSRF-Token', result.tokens.csrfToken);
+        return res;
+      } catch (err) {
+        if (err instanceof AppError && TERMINAL_REFRESH_ERROR_CODES.has(err.code)) {
+          const errRes = nextSuccess(requestId, err.statusCode, {});
+          // Rebuild standard error envelope while clearing cookies
+          const { handleRouteError } = await import('@/lib/http/errorHandler');
+          const formatted = handleRouteError(err, requestId, logger, env.NODE_ENV === 'production');
+          clearAuthCookies(formatted, env);
+          void errRes;
+          return formatted;
+        }
+        throw err;
+      }
+    },
+  );
+
+  const logout = createApiHandler(
+    {
+      requireDb: true,
+      optionalAuth: true,
+      csrfMode: 'auto',
+      envOverride: overrides.env,
+      loggerOverride: overrides.logger,
+    },
+    async ({ req, requestId, env, logger, auth, meta }) => {
+      const rawRefreshToken = getRequestCookie(req, env.REFRESH_COOKIE_NAME);
+      const authService = getAuthService(env, logger, overrides.verificationHook);
+      await authService.logout(rawRefreshToken, auth?.userId, meta);
+      const res = nextSuccess(requestId, 200, { loggedOut: true });
+      clearAuthCookies(res, env);
+      return res;
+    },
+  );
+
+  const logoutAll = createApiHandler(
+    {
+      requireDb: true,
+      requireAuth: true,
+      csrfMode: 'auto',
+      envOverride: overrides.env,
+      loggerOverride: overrides.logger,
+    },
+    async ({ requestId, env, logger, auth, meta }) => {
+      const authService = getAuthService(env, logger, overrides.verificationHook);
+      if (auth?.userId) {
+        await authService.logoutAll(auth.userId, meta);
+      }
+      const res = nextSuccess(requestId, 200, { loggedOutAll: true });
+      clearAuthCookies(res, env);
+      return res;
+    },
+  );
+
+  const changePassword = createApiHandler(
+    {
+      requireDb: true,
+      requireAuth: true,
+      csrfMode: 'auto',
+      envOverride: overrides.env,
+      loggerOverride: overrides.logger,
+    },
+    async ({ requestId, env, logger, auth, body, meta }) => {
+      if (!auth) {
+        throw new AppError(401, 'AUTHENTICATION_REQUIRED', 'Authentication is required.');
+      }
+      const input = changePasswordSchema.parse(body);
+      const authService = getAuthService(env, logger, overrides.verificationHook);
+      const result = await authService.changePassword(auth.userId, input, meta);
+
+      const res = nextSuccess(requestId, 200, {
+        user: result.user,
+        csrfToken: result.tokens.csrfToken,
+      });
+      setAuthCookies(res, env, result.tokens);
+      res.headers.set('X-CSRF-Token', result.tokens.csrfToken);
+      return res;
+    },
+  );
+
+  const me = createApiHandler(
+    {
+      requireDb: true,
+      requireAuth: true,
+      envOverride: overrides.env,
+      loggerOverride: overrides.logger,
+    },
+    ({ requestId, auth }) => {
+      return nextSuccess(requestId, 200, { user: auth?.user });
+    },
+  );
+
+  return {
+    OPTIONS,
+    getCsrf,
+    getSetupStatus,
+    initialSetup,
+    register,
+    login,
+    refresh,
+    logout,
+    logoutAll,
+    changePassword,
+    me,
+  };
+}
