@@ -20,7 +20,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "bootstrap:super-admin": "tsx scripts/bootstrap-super-admin.ts",
-    "db:ensure-indexes": "tsx scripts/ensure-indexes.ts"
+    "db:ensure-indexes": "tsx scripts/ensure-indexes.ts",
+    "env:check": "tsx scripts/check-env.ts"
   },
   "dependencies": {
     "argon2": "^0.45.3",

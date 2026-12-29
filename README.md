@@ -150,20 +150,21 @@ the server, never taken from the request body.
 
 ## Available Scripts
 
-| Script                          | Description                                                    |
-| :------------------------------ | :------------------------------------------------------------- |
-| `npm run dev`                   | Start Next.js dev server (UI + API) on `http://localhost:3000` |
-| `npm run build`                 | Production build (`next build`, includes a full type check)    |
-| `npm start`                     | Serve the production build on `http://localhost:3000`          |
-| `npm run typecheck`             | Strict TypeScript type-check (`tsc --noEmit`)                  |
-| `npm run lint`                  | ESLint across the repository                                   |
-| `npm run format`                | Format with Prettier                                           |
-| `npm run format:check`          | Verify Prettier formatting without writing                     |
-| `npm test`                      | Run the full Vitest suite (backend + frontend projects)        |
-| `npm run test:watch`            | Vitest in watch mode                                           |
-| `npm run typegen`               | Regenerate Next.js route types                                 |
-| `npm run bootstrap:super-admin` | Interactive CLI to provision the initial local `super_admin`   |
-| `npm run db:ensure-indexes`     | Create any missing MongoDB index; deploy step, fails loudly    |
+| Script                          | Description                                                      |
+| :------------------------------ | :--------------------------------------------------------------- |
+| `npm run dev`                   | Start Next.js dev server (UI + API) on `http://localhost:3000`   |
+| `npm run build`                 | Production build (`next build`, includes a full type check)      |
+| `npm start`                     | Serve the production build on `http://localhost:3000`            |
+| `npm run typecheck`             | Strict TypeScript type-check (`tsc --noEmit`)                    |
+| `npm run lint`                  | ESLint across the repository                                     |
+| `npm run format`                | Format with Prettier                                             |
+| `npm run format:check`          | Verify Prettier formatting without writing                       |
+| `npm test`                      | Run the full Vitest suite (backend + frontend projects)          |
+| `npm run test:watch`            | Vitest in watch mode                                             |
+| `npm run typegen`               | Regenerate Next.js route types                                   |
+| `npm run bootstrap:super-admin` | Interactive CLI to provision the initial local `super_admin`     |
+| `npm run db:ensure-indexes`     | Create any missing MongoDB index; deploy step, fails loudly      |
+| `npm run env:check`             | Validate configuration against the real schema; prints no values |
 
 ---
 
@@ -223,6 +224,18 @@ Prerequisites:
    creates missing indexes best-effort on cold start, but `autoIndex` is disabled in production,
    so this step is what makes index creation a verified precondition rather than a retry. It is
    additive only — it never drops an index and never touches documents.
+
+8. Validate the configuration before deploying:
+
+   ```bash
+   npm run env:check -- --production
+   ```
+
+   This runs the application's own schema against the current process environment with
+   `NODE_ENV=production` and no `.env` file, exactly as a Vercel function sees it. It reports
+   variable names and constraint messages only, never values. Any variable it rejects is one the
+   deployed API will answer with `503 SERVICE_CONFIGURATION_ERROR` on **every** endpoint,
+   because the environment is validated before any route logic runs.
 
 No `vercel.json` is required; the framework preset handles the build. `.vercelignore` excludes
 `_migration_backup`, `tests`, `docs` and `*.md` from the deployment.
