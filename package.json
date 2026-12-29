@@ -19,7 +19,8 @@
     "format:check": "prettier --check .",
     "test": "vitest run",
     "test:watch": "vitest",
-    "bootstrap:super-admin": "tsx scripts/bootstrap-super-admin.ts"
+    "bootstrap:super-admin": "tsx scripts/bootstrap-super-admin.ts",
+    "db:ensure-indexes": "tsx scripts/ensure-indexes.ts"
   },
   "dependencies": {
     "argon2": "^0.45.3",

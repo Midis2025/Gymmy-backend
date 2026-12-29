@@ -1,10 +1,11 @@
 import type { NextRequest, NextResponse } from 'next/server';
 import type { Logger } from 'pino';
-import { getRuntimeEnv, type AppEnv } from '@/lib/config/env';
-import { createLogger } from '@/lib/config/logger';
+import { EnvValidationError, getRuntimeEnv, type AppEnv } from '@/lib/config/env';
+import { createBootstrapLogger, createLogger } from '@/lib/config/logger';
 import { ensureServerlessDatabaseConnection, type DatabaseProbe } from '@/lib/db/database';
 import type { UserRole } from '@/models/user.model';
 import type { AuthContext } from '@/types/api';
+import { nextError } from './apiResponse';
 import { applyCorsHeaders, buildCorsPreflightResponse, validateAndBuildCorsHeaders } from './cors';
 import { handleRouteError } from './errorHandler';
 import {
@@ -55,6 +56,65 @@ export interface ApiHandlerOptions {
 
 const BODY_METHODS = new Set(['POST', 'PUT', 'PATCH']);
 
+interface ResolvedRuntime {
+  env?: AppEnv;
+  logger: Logger;
+  configError?: unknown;
+}
+
+/**
+ * Builds the validated environment and logger every route needs, without throwing.
+ *
+ * Previously this ran as bare statements outside the request try/catch, so a deployment
+ * whose environment failed validation threw before any error handling existed. The
+ * platform returned an empty-bodied 500 for every endpoint - including ones that touch
+ * neither database nor auth - with no envelope, no request id in the payload and no
+ * structured log line. Returning the failure instead of throwing keeps a misconfiguration
+ * diagnosable, which is the only way an operator can tell it apart from a code fault.
+ */
+function resolveRuntime(envOverride?: AppEnv, loggerOverride?: Logger): ResolvedRuntime {
+  try {
+    const env = envOverride ?? getRuntimeEnv();
+    return { env, logger: loggerOverride ?? createLogger(env) };
+  } catch (err) {
+    return { logger: loggerOverride ?? createBootstrapLogger(), configError: err };
+  }
+}
+
+/**
+ * Reports invalid runtime configuration without disclosing it.
+ *
+ * Validation messages name fields and constraints but never values, so they are safe to
+ * log in full; they are still withheld from production responses, because an unauthenticated
+ * caller learning which secrets a deployment is missing gains reconnaissance for nothing.
+ * Outside production the field names are returned, matching how `AppError` details are gated.
+ */
+function buildConfigurationErrorResponse(
+  requestId: string,
+  logger: Logger,
+  err: unknown,
+): NextResponse {
+  const issues = err instanceof EnvValidationError ? err.issues : [];
+  logger.fatal(
+    {
+      requestId,
+      errorName: err instanceof Error ? err.name : 'UnknownError',
+      invalidFields: issues.map((issue) => issue.field),
+      issues,
+    },
+    'Runtime configuration is invalid; API cannot serve requests',
+  );
+
+  const isProduction = process.env.NODE_ENV === 'production';
+  return nextError(requestId, 503, {
+    code: 'SERVICE_CONFIGURATION_ERROR',
+    message: 'Service is not correctly configured and cannot handle requests.',
+    ...(!isProduction && issues.length > 0
+      ? { details: issues.map((issue) => ({ field: issue.field, message: issue.message })) }
+      : {}),
+  });
+}
+
 export function createApiHandler(
   options: ApiHandlerOptions,
   handler: (ctx: RouteContextDeps) => Promise<NextResponse> | NextResponse,
@@ -64,8 +124,12 @@ export function createApiHandler(
     routeCtx?: { params?: Promise<Record<string, string>> },
   ): Promise<NextResponse> => {
     const requestId = resolveRequestId(req);
-    const env = options.envOverride ?? getRuntimeEnv();
-    const logger = options.loggerOverride ?? createLogger(env);
+    const runtime = resolveRuntime(options.envOverride, options.loggerOverride);
+    if (!runtime.env) {
+      return buildConfigurationErrorResponse(requestId, runtime.logger, runtime.configError);
+    }
+    const env = runtime.env;
+    const logger = runtime.logger;
 
     let corsHeaders = new Headers();
     try {
@@ -151,8 +215,12 @@ export function createApiHandler(
 export function createOptionsHandler(envOverride?: AppEnv) {
   return (req: NextRequest): NextResponse => {
     const requestId = resolveRequestId(req);
-    const env = envOverride ?? getRuntimeEnv();
-    const logger = createLogger(env);
+    const runtime = resolveRuntime(envOverride);
+    if (!runtime.env) {
+      return buildConfigurationErrorResponse(requestId, runtime.logger, runtime.configError);
+    }
+    const env = runtime.env;
+    const logger = runtime.logger;
     try {
       return buildCorsPreflightResponse(req, env.ALLOWED_ORIGINS, requestId);
     } catch (err) {

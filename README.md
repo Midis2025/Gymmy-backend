@@ -163,6 +163,7 @@ the server, never taken from the request body.
 | `npm run test:watch`            | Vitest in watch mode                                           |
 | `npm run typegen`               | Regenerate Next.js route types                                 |
 | `npm run bootstrap:super-admin` | Interactive CLI to provision the initial local `super_admin`   |
+| `npm run db:ensure-indexes`     | Create any missing MongoDB index; deploy step, fails loudly    |
 
 ---
 
@@ -218,6 +219,10 @@ Prerequisites:
 5. `ALLOW_ATLAS_DEV_BOOTSTRAP` must be absent or `false` in production.
 6. Keep `argon2`, `mongoose`, `mongodb` and `pino` in `serverExternalPackages` (already configured
    in `next.config.ts`) so the native and CommonJS packages are not bundled.
+7. Run `npm run db:ensure-indexes` against the production database as a deploy step. The app also
+   creates missing indexes best-effort on cold start, but `autoIndex` is disabled in production,
+   so this step is what makes index creation a verified precondition rather than a retry. It is
+   additive only — it never drops an index and never touches documents.
 
 No `vercel.json` is required; the framework preset handles the build. `.vercelignore` excludes
 `_migration_backup`, `tests`, `docs` and `*.md` from the deployment.

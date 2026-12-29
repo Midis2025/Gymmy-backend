@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import type { Logger } from 'pino';
 import type { AppEnv } from '../config/env';
+import { createCoreIndexes, IndexInitializationError } from '../config/models';
 import { AppError } from '../utils/AppError';
 
 export type DatabaseStatus =
@@ -42,6 +43,7 @@ const DEFAULT_DISCONNECT_TIMEOUT_MS = 5000;
 
 interface MongooseGlobalCache {
   connectionPromise: Promise<void> | null;
+  indexInitPromise: Promise<void> | null;
   listenersAttached: boolean;
   lastErrorDegraded: boolean;
   indexesSyncedUri: string | null;
@@ -55,6 +57,7 @@ function getMongoCache(): MongooseGlobalCache {
   if (!globalForMongo.__gymmyMongoCache) {
     globalForMongo.__gymmyMongoCache = {
       connectionPromise: null,
+      indexInitPromise: null,
       listenersAttached: false,
       lastErrorDegraded: false,
       indexesSyncedUri: null,
@@ -457,6 +460,60 @@ export function createDatabaseProbe(
 }
 
 /**
+ * Creates any missing core index once per process, after the connection is verified.
+ *
+ * Why this exists: `autoIndex` is disabled in production (building indexes
+ * implicitly on a live cluster is unsafe), and `ensureCoreIndexes()` is only
+ * invoked by the bootstrap CLI and the test harness. Without this hook a
+ * production deployment would run with **no** indexes at all — including the
+ * `unique_single_super_admin_role` partial unique index that is the database-level
+ * backstop against two Super Admins being created concurrently, and the TTL
+ * indexes that bound `refresh_recoveries` and `rate_limits` growth.
+ *
+ * Concurrency: the in-flight promise is cached on `globalThis`, so parallel
+ * invocations inside one instance perform the work once. Across instances the
+ * operation is naturally idempotent — `createIndexes()` never drops anything and
+ * MongoDB treats an existing index as a no-op.
+ *
+ * Failure policy: a failure is logged at `error` level and the cache is left
+ * unset so the next request retries. It deliberately does **not** fail the
+ * request. An index build that is slow or transiently unavailable would
+ * otherwise take the entire application down, and index creation is an
+ * operational concern rather than a per-request precondition. The failure is
+ * never recorded as success. Operators who need a hard guarantee should run
+ * `npm run db:ensure-indexes` as a deploy step, which fails loudly.
+ */
+async function ensureRuntimeIndexes(uri: string, logger?: Logger): Promise<void> {
+  const cache = getMongoCache();
+  if (cache.indexesSyncedUri === uri) {
+    return;
+  }
+  if (cache.indexInitPromise) {
+    return cache.indexInitPromise;
+  }
+
+  cache.indexInitPromise = (async () => {
+    try {
+      await createCoreIndexes();
+      cache.indexesSyncedUri = uri;
+    } catch (err) {
+      logger?.error(
+        {
+          modelName: err instanceof IndexInitializationError ? err.modelName : 'unknown',
+          errorName: err instanceof Error ? err.name : 'IndexInitializationError',
+          errorMessage: sanitizeDatabaseErrorMessage(err),
+        },
+        'Core index initialization failed; it will be retried on the next request',
+      );
+    } finally {
+      cache.indexInitPromise = null;
+    }
+  })();
+
+  return cache.indexInitPromise;
+}
+
+/**
  * Ensures the warm serverless instance holds a verified connection to the configured
  * MongoDB target before executing database operations.
  */
@@ -468,5 +525,6 @@ export async function ensureServerlessDatabaseConnection(
   await manager.connect();
   if (env.MONGODB_URI) {
     assertVerifiedDatabaseConnection(env);
+    await ensureRuntimeIndexes(env.MONGODB_URI, logger);
   }
 }

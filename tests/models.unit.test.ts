@@ -1,6 +1,8 @@
-import { Types } from 'mongoose';
+import mongoose, { Types } from 'mongoose';
 import { describe, expect, it } from 'vitest';
 import { registeredModels } from '@/lib/config/models';
+import { AdminInvitationModel } from '@/models/admin-invitation.model';
+import { RateLimitModel } from '@/models/rate-limit.model';
 import {
   AuditLogModel,
   sanitizeAuditMetadata,
@@ -15,9 +17,11 @@ const DUMMY_TOKEN_HASH = 'a'.repeat(64);
 
 describe('Database models — schema validation, normalization, serialization, and indexes', () => {
   describe('Central model registration', () => {
-    it('registers only Phase 1 core models without duplicates', () => {
+    it('registers every Phase 1 core model without duplicates', () => {
       expect(Object.keys(registeredModels).sort()).toEqual([
+        'AdminInvitation',
         'AuditLog',
+        'RateLimit',
         'RefreshRecovery',
         'Session',
         'User',
@@ -26,6 +30,31 @@ describe('Database models — schema validation, normalization, serialization, a
       expect(registeredModels.Session).toBe(SessionModel);
       expect(registeredModels.RefreshRecovery).toBe(RefreshRecoveryModel);
       expect(registeredModels.AuditLog).toBe(AuditLogModel);
+      expect(registeredModels.AdminInvitation).toBe(AdminInvitationModel);
+      expect(registeredModels.RateLimit).toBe(RateLimitModel);
+    });
+
+    it('covers every Mongoose model the application actually defines', () => {
+      // Guards the failure mode this registry exists to prevent: a model added
+      // under src/models that nobody lists here silently loses its indexes,
+      // because the registry is the only thing that walks them.
+      const registryNames = Object.values(registeredModels)
+        .map((model) => model.modelName)
+        .sort();
+      expect(registryNames).toEqual(Object.keys(mongoose.models).sort());
+    });
+
+    it('declares a distinct collection per registered model', () => {
+      const collections = Object.values(registeredModels).map((m) => m.collection.collectionName);
+      expect(new Set(collections).size).toBe(collections.length);
+      expect(collections.sort()).toEqual([
+        'admin_invitations',
+        'audit_logs',
+        'rate_limits',
+        'refresh_recoveries',
+        'sessions',
+        'users',
+      ]);
     });
   });
 

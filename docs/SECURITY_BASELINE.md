@@ -51,7 +51,23 @@ This document records the foundational security controls of the unified Next.js 
 - `429` responses carry `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset` and
   `Retry-After`, so a well-behaved client can back off instead of retrying into the same wall.
 
-## 7. Known Limitations
+## 7. Index-Dependent Controls
+
+Two security controls are enforced by MongoDB indexes rather than by application code alone, so
+they hold only if the indexes exist:
+
+- `unique_single_super_admin_role` (partial unique on `users`) is the database-level backstop
+  against two Super Admins being created by concurrent setup requests. The application-level check
+  alone has a time-of-check/time-of-use window.
+- The TTL indexes on `sessions`, `refresh_recoveries` and `rate_limits` bound how long session,
+  encrypted recovery and rate-limit records persist. Without them, encrypted recovery material
+  would outlive its intended window.
+
+Because `autoIndex` is disabled in production, these indexes are created by
+`createCoreIndexes()` on serverless cold start (best-effort, logged and retried) and
+authoritatively by the `npm run db:ensure-indexes` deploy step, which fails loudly.
+
+## 8. Known Limitations
 
 - The limiter keys on client IP. Behind a shared NAT or a large corporate proxy, legitimate users
   share a bucket; conversely, an attacker with a wide address pool is slowed rather than stopped.

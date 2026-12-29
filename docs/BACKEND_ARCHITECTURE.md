@@ -183,6 +183,13 @@ per-invocation connection management:
    before any query runs.
 5. A failed connection produces `503 DATABASE_CONNECTION_FAILED`; the handler body never runs and
    credentials never appear in the response or the logs.
+6. Once the connection is verified, `createCoreIndexes()` runs once per process to create any
+   missing index. This is required because `autoIndex` is disabled in production, so without it a
+   deployment would run with no indexes — including the partial unique index that stops two Super
+   Admins being created concurrently and the TTL indexes that bound collection growth. It is
+   additive only, deduplicated by an in-flight promise on `globalThis`, and best-effort: a failure
+   is logged and retried rather than failing the request. See
+   [DATABASE_ARCHITECTURE.md](./DATABASE_ARCHITECTURE.md).
 
 `GET /api/v1/health` is deliberately declared `requireDb: false` so it can report an outage instead
 of failing with one. As a consequence the **first** request to a cold instance reports

@@ -162,3 +162,70 @@ Append-only security and administrative audit ledger.
 
 - In production (`NODE_ENV === 'production'`), `autoIndex` is disabled (`autoIndex: false`) so index creation does not impact live cluster latency; run an explicit migration / `ensureCoreIndexes()` script during deployment windows.
 - Future phases adding `Program`, `WorkoutLog`, `NutritionGuide`, `Subscription`, and `Payment` collections should reference `User._id` rather than expanding the `users` document with unbounded arrays.
+
+---
+
+## Model Registration & Index Initialization
+
+### The registry
+
+`src/lib/config/models.ts` exports `registeredModels`, which lists **all six** core models:
+`User`, `Session`, `RefreshRecovery`, `AuditLog`, `AdminInvitation` and `RateLimit`. The registry
+is the single source of truth for index initialization — nothing else walks the schemas — so a
+model missing from it silently has no index guarantee. A regression test asserts the registry
+covers every model `mongoose.models` actually holds, so adding a model under `src/models/` without
+registering it fails the suite.
+
+### Two initialization functions, deliberately different
+
+| Function              | Mechanism               | Drops indexes?                     | Used by                                                  |
+| :-------------------- | :---------------------- | :--------------------------------- | :------------------------------------------------------- |
+| `ensureCoreIndexes()` | `Model.syncIndexes()`   | **Yes** — reconciles to the schema | Bootstrap CLI, test harness, `npm run db:ensure-indexes` |
+| `createCoreIndexes()` | `Model.createIndexes()` | No — additive only                 | Serverless cold start                                    |
+
+`syncIndexes()` is reconciling and therefore destructive: it removes indexes the schema no longer
+declares. That is correct for a deliberate operation where the schema is authoritative, but it must
+never run automatically against live data from an arbitrary instance. The request path uses
+`createIndexes()`, which only adds and treats an existing index as a no-op — safe to run
+concurrently from many instances.
+
+Both reject with `IndexInitializationError`, naming the failing model, so a partial failure can
+never be mistaken for success.
+
+### Why the runtime hook exists
+
+`autoIndex` is `false` when `NODE_ENV === 'production'`, and `ensureCoreIndexes()` is only invoked
+by the CLI and the tests. Before Stage 6.3.1 that combination meant a production deployment would
+run with **no indexes at all** — including:
+
+- `unique_single_super_admin_role`, the database-level backstop against two Super Admins being
+  created by concurrent setup requests;
+- the TTL indexes that bound growth of `sessions`, `refresh_recoveries` and `rate_limits`;
+- the unique indexes on `users.email`, `sessions.refreshTokenHash` and
+  `admin_invitations.tokenHash`.
+
+`ensureServerlessDatabaseConnection()` now calls `createCoreIndexes()` once per process after the
+connection is verified, deduplicated through an in-flight promise on `globalThis`.
+
+### Failure policy
+
+An index initialization failure is logged at `error` level and the per-process cache is left unset
+so the next request retries. It deliberately does **not** fail the request: an index build that is
+slow or transiently unavailable would otherwise take the whole application down, and index creation
+is an operational concern rather than a per-request precondition. The failure is never recorded as
+success.
+
+Because that path is best-effort, operators who need a hard guarantee should run the deploy step:
+
+```bash
+npm run db:ensure-indexes
+```
+
+It exits non-zero on any failure, so a pipeline stops.
+
+### TTL asymmetry is intentional
+
+`sessions.expiresAt`, `refresh_recoveries.expiresAt` and `rate_limits.expiresAt` are TTL indexes
+(`expireAfterSeconds: 0`). `admin_invitations.expiresAt` is a **plain** index: an expired invitation
+must remain visible and auditable rather than silently disappearing. A regression test pins this
+distinction so it is not "fixed" by mistake.
