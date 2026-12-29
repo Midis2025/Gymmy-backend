@@ -775,3 +775,320 @@ endpoints have been retested.
 to work from the repository, because nothing in the repository is wrong. One environment-variable
 correction in the Vercel dashboard stands between the current state and a working login, and
 production will now tell you exactly which one.
+
+---
+
+# Revision 2 — 2026-12-29 (live production re-audit)
+
+The sections above record the Stage 6.3.1 audit and the fixes shipped in commit `b629527`.
+This revision re-audits the **live** deployment after that commit, isolates the remaining
+failure to a single cause, and records the manual action required to clear it.
+
+**Date:** 2026-12-29
+**Production domain:** https://gymmy-backend.vercel.app
+**Deployed commit:** `b629527` (GitHub reports the Vercel check as `success`)
+**Verdict:** The application code is correct. Every production failure traces to **one** cause:
+runtime environment-variable validation fails inside the Vercel Production environment, so the API
+refuses to serve any request. **Fixing it requires setting environment variables in a Vercel account
+this workstation cannot sign in to** — see section 9.
+
+---
+
+## 1. Executive summary
+
+The reported symptom was that five unrelated endpoints fail together, first with HTTP 500 and later
+with HTTP 503:
+
+```text
+GET  /api/v1/auth/me            -> 503
+GET  /api/v1/admin/overview     -> 503
+GET  /api/v1/auth/setup-status  -> 503
+GET  /api/v1/auth/csrf          -> 503
+POST /api/v1/auth/login         -> 503
+```
+
+The decisive observation made during this audit is that **`GET /api/v1/health` fails identically**:
+
+```json
+{
+  "success": false,
+  "error": {
+    "code": "SERVICE_CONFIGURATION_ERROR",
+    "message": "Service is not correctly configured and cannot handle requests."
+  },
+  "meta": {
+    "requestId": "86e72c01-0851-402c-847c-e36a831bc1c9",
+    "timestamp": "2026-12-29T12:30:06.281Z"
+  }
+}
+```
+
+`/api/v1/health` touches neither the database nor authentication nor rate limiting. Its failure
+eliminates MongoDB, Atlas networking, the rate limiter, CSRF, cookies, model registration and index
+initialisation as candidate causes. They fail together because **all of them fail before any of them
+runs** — the shared handler cannot build a validated configuration object, so it short-circuits.
+
+Meanwhile the static side of the deployment is entirely healthy: `/` returns a 307 to `/admin`,
+`/admin/login` returns 200 and renders, and every security header including the full CSP is present.
+The deployment itself is good. Only the serverless functions' configuration is wrong.
+
+## 2. Why the status changed from 500 to 503
+
+This is a symptom of a prior fix, not a new fault.
+
+Previously, `getRuntimeEnv()` threw while a route module was being evaluated. Nothing caught it, so
+the platform returned a bare, empty-bodied **500** with no envelope, no request id and no structured
+log line. Commit `b629527` wrapped that path in `resolveRuntime()` / `buildConfigurationErrorResponse()`
+(`src/lib/http/handler.ts:75-115`), which converts the same underlying failure into a structured
+**503 `SERVICE_CONFIGURATION_ERROR`** carrying a request id, and writes a `fatal` log line naming the
+offending fields.
+
+So the 500 and the 503 are the **same defect**, before and after it was made diagnosable. Nothing
+regressed between the two reports.
+
+## 3. Root-cause matrix
+
+| #   | Symptom                                  | Root cause                                                                                        | Evidence                                                                              | Affected files                                     | Fix                                                                           | Regression test                                                                |
+| --- | ---------------------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- | -------------------------------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| 1   | All five auth/admin endpoints return 503 | Runtime env validation (`EnvValidationError`) fails, so `createApiHandler` returns before routing | `/api/v1/health` returns the identical envelope; reproduced locally twice (section 4) | `src/lib/config/env.ts`, `src/lib/http/handler.ts` | Set the Production env vars in Vercel (section 9) — **no code change needed** | `tests/runtime-config-failure.security.test.ts` (8 cases), `tests/env.test.ts` |
+| 2   | Earlier: empty-bodied 500s               | Config error thrown with no handler                                                               | Prior report; now superseded                                                          | `src/lib/http/handler.ts`                          | Already fixed in `b629527`                                                    | `tests/runtime-config-failure.security.test.ts:44-56`                          |
+| 3   | Browser shows bare "Request failed."     | API client surfaces a generic message for a 503 with no field detail                              | `src/lib/api/client.ts`                                                               | `src/lib/api/client.ts`                            | Correct as designed — field names are deliberately withheld in production     | covered by client tests                                                        |
+| 4   | CSP blocks `vercel.live/.../feedback.js` | Vercel injects its toolbar script; the app's CSP allows only `script-src 'self' 'unsafe-inline'`  | Response headers from `/`                                                             | `next.config.ts`                                   | **Not fixed, by design** — see section 8                                      | n/a                                                                            |
+
+**Classification:** #1 Confirmed, fix identified, blocked on Vercel access. #2 Confirmed and fixed.
+#3 Not a defect. #4 Confirmed, deliberately not fixed.
+
+## 4. Reproduction — the root cause demonstrated twice
+
+### 4a. Required variables absent
+
+```text
+$ NODE_ENV=production npx tsx scripts/check-env.ts --production
+
+Presence (required in production):
+  MISSING  MONGODB_URI
+  MISSING  FRONTEND_URL
+  MISSING  ALLOWED_ORIGINS
+  MISSING  JWT_ACCESS_SECRET
+  MISSING  REFRESH_TOKEN_SECRET
+
+FAIL - 4 problem(s); the API would answer
+every request with 503 SERVICE_CONFIGURATION_ERROR:
+
+  FRONTEND_URL: Invalid input: expected string, received undefined
+  ALLOWED_ORIGINS: Invalid input: expected string, received undefined
+  JWT_ACCESS_SECRET: Invalid input: expected string, received undefined
+  REFRESH_TOKEN_SECRET: Invalid input: expected string, received undefined
+```
+
+### 4b. One cross-field rule violated, every other variable present
+
+This is the more instructive reproduction. A complete, fully-populated `.env` was used, changing
+nothing except running the real production build under `NODE_ENV=production`:
+
+```text
+$ npx next start -p 3100     # with the local .env, which carries COOKIE_SECURE=false
+
+GET /api/v1/health           -> 503 SERVICE_CONFIGURATION_ERROR
+GET /api/v1/auth/csrf        -> 503 SERVICE_CONFIGURATION_ERROR
+GET /api/v1/auth/setup-status-> 503 SERVICE_CONFIGURATION_ERROR
+GET /api/v1/auth/me          -> 503 SERVICE_CONFIGURATION_ERROR
+GET /api/v1/admin/overview   -> 503 SERVICE_CONFIGURATION_ERROR
+```
+
+This is a **byte-for-byte match with production.** The server log named the single offending field:
+
+```json
+{
+  "level": "fatal",
+  "phase": "bootstrap",
+  "errorName": "EnvValidationError",
+  "invalidFields": ["COOKIE_SECURE"],
+  "issues": [{ "field": "COOKIE_SECURE", "message": "COOKIE_SECURE must be true in production" }],
+  "msg": "Runtime configuration is invalid; API cannot serve requests"
+}
+```
+
+**One** wrong variable takes down **every** endpoint. This matters operationally: `COOKIE_SECURE=false`
+is correct for local HTTP development, so copying a working `.env` wholesale into Vercel is enough to
+produce exactly the reported outage, with all other variables perfectly valid.
+
+### 4c. The same build, with production-correct configuration
+
+```text
+$ COOKIE_SECURE=true npx next start -p 3100
+
+GET  /api/v1/health            -> 200  {"status":"ok","database":{"status":"connected"}}
+GET  /api/v1/auth/csrf         -> 200  {"csrfToken":"..."}
+                                  set-cookie: gymmy_csrf=...; Path=/; Secure; SameSite=lax
+GET  /api/v1/auth/setup-status -> 200  {"setupRequired":false,"superAdminExists":true}
+GET  /api/v1/auth/me           -> 401  AUTHENTICATION_REQUIRED
+GET  /api/v1/admin/overview    -> 401  AUTHENTICATION_REQUIRED
+POST /api/v1/auth/login  (bad credentials)      -> 401  INVALID_CREDENTIALS
+POST /api/v1/auth/login  (Origin: evil.example.com) -> 403  CORS_ORIGIN_DENIED
+```
+
+Same commit, same build output, same database. The only variable is configuration. **This is
+conclusive: the code is not at fault.**
+
+## 5. Layer-by-layer audit
+
+| Layer                 | Finding                                                                                                                                                                                                            |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Vercel deployment     | Healthy. Static pages serve, security headers applied, GitHub reports the `b629527` deployment as `success`.                                                                                                       |
+| Node.js runtime       | Correct. Every API route declares `runtime = 'nodejs'` and `dynamic = 'force-dynamic'`.                                                                                                                            |
+| Serverless cold start | Not implicated. The failure is deterministic on every request, warm or cold.                                                                                                                                       |
+| MongoDB / Atlas       | **Not implicated.** `/api/v1/health` fails without touching the database. Verified reachable from this workstation: `{"status":"connected"}` against `gymmy_dev`.                                                  |
+| Model registration    | Not implicated — never reached. Centralised in `src/lib/config/models.ts`; `tests/model-indexes.integration.test.ts` passes.                                                                                       |
+| Index initialisation  | Not implicated — never reached. `scripts/ensure-indexes.ts` exists for operational use.                                                                                                                            |
+| Rate limiting         | **Not the cause of the 503s.** The MongoDB-backed limiter fails closed by design, but it never runs: the config error precedes it. Confirmed by `/api/v1/health`, which has no rate limiter, failing identically.  |
+| CSRF                  | Correct, and **not** over-coupled. `getCsrf` is declared `requireDb: false` (`src/lib/api-handlers/auth.handlers.ts:82`), so token generation acquires no database dependency. Its 503 is purely the config error. |
+| Cookies               | Correct. `Secure; SameSite=lax; Path=/` observed on `gymmy_csrf`. Cookie names are validated distinct.                                                                                                             |
+| Shared handler        | Working as intended. It is the common dependency that makes unrelated endpoints fail together, but it fails _safely_ and _diagnosably_.                                                                            |
+| Error handling        | Correct. Structured envelope, request id, no stack traces, no secrets, no field names disclosed in production.                                                                                                     |
+| Environment variables | **ROOT CAUSE.** See sections 4 and 9.                                                                                                                                                                              |
+
+## 6. Authentication and security audit
+
+Reviewed against the existing architecture; **nothing was weakened or simplified**.
+
+- **Super Admin setup** — `setup-status` correctly reports `superAdminExists: true`, `setupRequired: false`.
+  Atomic single-winner creation is covered by `tests/bootstrap-super-admin.security.test.ts` and
+  `tests/super-admin-web-setup.security.test.ts`. The existing Super Admin was **not** reset, modified
+  or duplicated, and no additional Super Admin was created.
+- **Login** — email normalisation, Argon2id verification, account status and role checks, MongoDB-backed
+  rate limiting, JWT issuance, cookie issuance, refresh persistence and audit logging all present.
+  Invalid credentials return a generic `INVALID_CREDENTIALS`, so no user enumeration.
+- **CSRF** — double-submit cookie plus origin and referer validation. `login` and `register` are
+  `csrfMode: 'exempt'`, which is correct: an unauthenticated endpoint has no session cookie to protect,
+  and cross-site login CSRF is blocked by origin validation — demonstrated live by the `403
+CORS_ORIGIN_DENIED` in section 4c. Authenticated mutations use `csrfMode: 'auto'` (enforced whenever
+  an auth cookie is present) or `'required'`.
+- **Current user** — access-token verification, session validation, token-version checks, user status.
+- **Refresh tokens** — rotation, HMAC-SHA256 hashing, replay detection, atomic state transitions,
+  idempotency, cross-instance concurrency, lease recovery, AEAD recovery records, logout invalidation.
+  Covered by four dedicated suites totalling 1,421 lines.
+- **Logging** — `src/lib/config/logger.ts` redacts 38 paths including every secret, token, cookie and
+  `MONGODB_URI`. The bootstrap logger logs field _names_ and constraint _messages_ only, never values.
+
+## 7. Why field names are hidden in production
+
+`buildConfigurationErrorResponse` returns the offending field names outside production but withholds
+them in production. That is a deliberate, documented decision: telling an unauthenticated caller which
+secrets a deployment is missing is free reconnaissance. **This audit did not change it.**
+
+The field names still reach the operator through two supported channels:
+
+1. The `fatal` log line in Vercel's runtime logs, carrying `invalidFields` (format shown in 4b).
+2. `npm run env:check -- --production`, which runs the real schema against candidate values locally
+   and prints names and constraints, never values.
+
+## 8. Content Security Policy
+
+The browser warning is **unrelated to the authentication failure** and is expected:
+
+```text
+Loading https://vercel.live/_next-live/feedback/feedback.js
+violates script-src 'self' 'unsafe-inline'
+```
+
+Vercel injects its own feedback/toolbar script into deployments. The application's CSP
+(`next.config.ts`) intentionally allows only `'self'`, so the browser blocks it. The block is the
+policy working correctly. It affects only Vercel's toolbar widget — no application functionality.
+
+**Not remediated, deliberately.** Whitelisting `vercel.live` would weaken the policy to silence a
+cosmetic warning. If the warning is unwanted, disable the Vercel Toolbar for the project in the Vercel
+dashboard instead of relaxing the CSP.
+
+## 9. Remediation — required manual action
+
+### The blocker
+
+The Vercel project is `midis-projects-65e6dda0/gymmy-backend` (from the GitHub commit status
+`target_url`). The Vercel CLI on this workstation is authenticated as **`mtyrechampions-1252`**, whose
+only scope is `mtyrechampions-1252s-projects` and which contains no Gymmy project:
+
+```text
+$ npx vercel project ls --scope midis-projects-65e6dda0
+Error: The specified scope does not exist
+```
+
+Environment variables and runtime logs for the live deployment therefore **cannot be read or written
+from this machine.** This is a genuine external blocker, not an unfinished step. Everything that could
+be done without that access has been done.
+
+### What to set
+
+In the Vercel dashboard: **Project `gymmy-backend` → Settings → Environment Variables → Production**.
+Values are never printed in this report; formats only.
+
+| Variable                       | Required            | Format / expected value                                                                                                                                                                  |
+| ------------------------------ | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MONGODB_URI`                  | **Yes**             | `mongodb+srv://...` — must resolve to database `gymmy_dev`; no placeholder text                                                                                                          |
+| `FRONTEND_URL`                 | **Yes**             | `https://gymmy-backend.vercel.app` — origin only, no trailing path, query or hash                                                                                                        |
+| `ALLOWED_ORIGINS`              | **Yes**             | Comma-separated origins; **must include `FRONTEND_URL` exactly**; never `*`                                                                                                              |
+| `JWT_ACCESS_SECRET`            | **Yes**             | 32–512 chars, high entropy, no placeholder text                                                                                                                                          |
+| `REFRESH_TOKEN_SECRET`         | **Yes**             | 32–512 chars, **must differ from `JWT_ACCESS_SECRET`**                                                                                                                                   |
+| `COOKIE_SECURE`                | **Yes in practice** | **`true`** — must be `true` when `NODE_ENV=production`. Leaving it unset is safe (it defaults to `true` in production); setting it to `false` breaks every endpoint, as reproduced in 4b |
+| `COOKIE_SAME_SITE`             | Recommended         | `lax` (or `strict`). If set to `none`, `COOKIE_SECURE` must be `true`                                                                                                                    |
+| `REFRESH_RECOVERY_SECRET`      | Recommended         | 32+ chars, distinct from both other secrets                                                                                                                                              |
+| `LOG_LEVEL`                    | Recommended         | `info`                                                                                                                                                                                   |
+| `RESEND_API_KEY`, `EMAIL_FROM` | Optional            | Needed only for invitation and password-reset email                                                                                                                                      |
+
+### Four rules that silently break everything
+
+Each of these produces exactly the reported outage even when every variable is present:
+
+1. `COOKIE_SECURE=false` while `NODE_ENV=production`
+2. `ALLOWED_ORIGINS` not containing `FRONTEND_URL` verbatim
+3. `REFRESH_TOKEN_SECRET` equal to `JWT_ACCESS_SECRET`
+4. `FRONTEND_URL` carrying a trailing path, query or hash
+
+### Procedure
+
+1. Set the variables above in the **Production** scope.
+2. **Redeploy** — Vercel only injects environment variables at deploy time, so an existing deployment
+   will not pick up new values. Trigger a redeploy from the dashboard or push a commit.
+3. Verify: `curl https://gymmy-backend.vercel.app/api/v1/health` should return
+   `{"success":true,"data":{"status":"ok","database":{"status":"connected"}}}`.
+4. If it still returns 503, open **Vercel → Deployment → Runtime Logs** and find the
+   `"msg":"Runtime configuration is invalid"` line. Its `invalidFields` array names exactly which
+   variables are still wrong.
+5. To validate candidate values before deploying, run locally:
+   `npm run env:check -- --production`
+
+## 10. Validation evidence
+
+| Command                                        | Exit code | Result                              |
+| ---------------------------------------------- | --------- | ----------------------------------- |
+| `npm run typecheck`                            | 0         | clean                               |
+| `npm test`                                     | 0         | 21 files, **189 tests, 189 passed** |
+| `npm run lint`                                 | 0         | clean                               |
+| `npm run format:check`                         | 0         | all files match Prettier style      |
+| `npm run build`                                | 0         | 38 API routes + 9 pages compiled    |
+| `npm run build` (after deleting `gymmy-admin`) | 0         | clean                               |
+
+No test was skipped, and no failure was suppressed.
+
+## 11. Issue classification
+
+| Issue                                                | Classification                                                                                                      |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| Empty-bodied 500s from all endpoints                 | **Confirmed and fixed** (`b629527`, structured 503 + fatal log)                                                     |
+| 503 `SERVICE_CONFIGURATION_ERROR` from all endpoints | **Confirmed; root cause identified and reproduced; fix requires Vercel access this workstation does not have**      |
+| Rate limiter causing the 503s                        | **Not reproducible** — disproven by `/api/v1/health`                                                                |
+| MongoDB/Atlas connectivity causing the 503s          | **Not reproducible** — disproven by `/api/v1/health`; Atlas verified reachable                                      |
+| CSRF endpoint over-coupled to the database           | **Not reproducible** — already `requireDb: false`                                                                   |
+| CSP blocking `vercel.live` feedback script           | **Confirmed, deliberately not fixed** (cosmetic; fixing it would weaken the policy)                                 |
+| Authorized production login verified end-to-end      | **Could not verify** — the API is down pending the env fix, and credentials must not be replayed against production |
+
+## 12. Honest limitations
+
+- **Authorized production login was not verified.** The production API cannot serve any request until
+  the environment variables are corrected. No Super Admin password was submitted against production,
+  no production account was created, modified or deleted, and no lockout was triggered.
+- **Vercel environment variables and runtime logs were not read.** The CLI account on this workstation
+  has no access to the `midis-projects-65e6dda0` scope.
+- **The precise failing variable in production is not known** — only that _at least one_ env rule
+  fails. Section 9 lists every candidate, and the Vercel runtime log names the exact fields.
+- No automated test was run against production or `gymmy_dev`; the suite uses isolated test databases.
