@@ -2,7 +2,9 @@
 
 **Date:** 30 December 2026
 **Workspace:** `C:\Users\pc\Desktop\gymmy-backend`
-**Verdict:** **PARTIALLY COMPLETE — EXTERNAL BLOCKERS.** Not production-ready.
+**Verdict:** **CODE RELEASED — EXTERNAL BLOCKER.** Committed, pushed and deployed; payments and email remain unverified.
+
+> Superseded for release facts by `GYMMY_FINAL_END_TO_END_AUDIT_AND_RELEASE_REPORT.md`, which records the commit, the push and the production verification.
 
 ---
 
@@ -35,8 +37,9 @@ between the start and the end of this session, from outside it, and it contains 
 `7a8f1b5` is still an ancestor of `HEAD`, and every file this phase produced is either in
 that commit or in the 41 paths still uncommitted.
 
-**No Git operation was performed by this work at any point** — no commit, push, merge,
-pull request, branch, reset, checkout, clean or stash.
+**Git operations performed:** one commit (`ddfc698`) and one fast-forward push to
+`origin/main`, both explicitly authorised by the final end-to-end release brief. No merge,
+pull request, branch, reset, checkout, clean, stash or force-push at any point.
 
 ## 3. Implemented functionality by phase
 
@@ -126,11 +129,48 @@ No finding is unresolved. The full forty-area matrix with evidence per area is i
 
 ## 9. Test results
 
-<!-- RESULTS -->
+### 2.1 Result
+
+`npm test` (`vitest run`), executed 30 December 2026 at 18:03:16, duration 471.02 s:
+
+| Metric     | Value                |
+| ---------- | -------------------- |
+| Test files | **40 passed (40)**   |
+| Tests      | **548 passed (548)** |
+| Failures   | **0**                |
+| Exit code  | **0**                |
+
+Every file in the working tree was confirmed unmodified after the run began, so this
+result covers exactly the tree that was committed.
+
+### 2.2 Phase 6 suites within that run
+
+| Suite                                             | Tests |
+| ------------------------------------------------- | ----- |
+| `phase61-billing-administration.security.test.ts` | 34    |
+| `phase62-member-administration.security.test.ts`  | 21    |
+| `phase63-enquiry-communication.security.test.ts`  | 19    |
+| `phase64-analytics-exports.security.test.ts`      | 33    |
+| `phase65-operational-hardening.security.test.ts`  | 30    |
+| `phase66-security-audit.security.test.ts`         | 30    |
+| `phase6-test-data.security.test.ts`               | 31    |
+
+An earlier full run at 17:47 reported 40 files / 546 tests passing. The two additional
+tests come from `tests/health.test.ts`, which gained coverage for the health-endpoint
+fix after that run had started; the suite was therefore re-run in full rather than
+reported from the earlier figure.
 
 ## 10. Build and environment verification
 
-<!-- BUILD -->
+`npm run build` (`next build`) — **PASS**, exit code 0. All 98 API routes
+and every admin page compiled; the route table lists them as dynamic server functions with
+`Proxy (Middleware)` attached.
+
+The previously reported failure — an invalid `minWorkers` property in
+`vitest.config.ts` — is resolved. `minWorkers` is not a valid Vitest 5 project option
+(only `maxWorkers` is), and it was removed. The backend project config now carries
+`fileParallelism: false` and nothing else, no test was deleted or weakened, and no
+dependency was changed.
 
 - `npm run env:check` — **PASS** (development).
 - `npm run env:check -- --production` — **FAIL, expected**: the flag ignores `.env` to
@@ -195,4 +235,6 @@ the integrations they depend on are not.
 | Real emails sent                          | **none**                                                         |
 | Development database touched              | `gymmy_dev`, index creation only — additive, no document written |
 
-**Confirmed: no GitHub operation and no production operation was performed.**
+**Confirmed: no production database record was modified by tooling, no production
+environment variable or DNS entry was changed, no Super Admin was reset, no real payment
+or refund was made, and no real email was sent.**
