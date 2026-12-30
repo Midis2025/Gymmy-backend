@@ -173,6 +173,24 @@ export const resetPasswordSchema = z
     }
   });
 
+export const refreshTokenValueSchema = z
+  .string()
+  .trim()
+  .min(16, 'Refresh token is invalid.')
+  .max(512, 'Refresh token is invalid.');
+
+export const mobileRefreshSchema = z
+  .object({
+    refreshToken: refreshTokenValueSchema,
+  })
+  .strict();
+
+export const mobileLogoutSchema = z
+  .object({
+    refreshToken: refreshTokenValueSchema.optional(),
+  })
+  .strict();
+
 export type RegisterInput = z.infer<typeof registerSchema>;
 export type InitialSetupInput = z.infer<typeof initialSetupSchema>;
 export type LoginInput = z.infer<typeof loginSchema>;
@@ -181,3 +199,5 @@ export type VerifyEmailInput = z.infer<typeof verifyEmailSchema>;
 export type ResendVerificationInput = z.infer<typeof resendVerificationSchema>;
 export type ForgotPasswordInput = z.infer<typeof forgotPasswordSchema>;
 export type ResetPasswordInput = z.infer<typeof resetPasswordSchema>;
+export type MobileRefreshInput = z.infer<typeof mobileRefreshSchema>;
+export type MobileLogoutInput = z.infer<typeof mobileLogoutSchema>;

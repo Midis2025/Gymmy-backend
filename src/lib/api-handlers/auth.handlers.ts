@@ -1,7 +1,7 @@
 import type { NextRequest } from 'next/server';
 import type { Logger } from 'pino';
 import { clearAuthCookies, setAuthCookies, setCsrfCookie } from '@/lib/auth/cookie.utils';
-import { generateCsrfToken } from '@/lib/auth/token.utils';
+import { generateCsrfToken, parseDurationToMs } from '@/lib/auth/token.utils';
 import type { AppEnv } from '@/lib/config/env';
 import { nextSuccess } from '@/lib/http/apiResponse';
 import { createApiHandler, createOptionsHandler } from '@/lib/http/handler';
@@ -12,6 +12,8 @@ import {
   forgotPasswordSchema,
   initialSetupSchema,
   loginSchema,
+  mobileLogoutSchema,
+  mobileRefreshSchema,
   registerSchema,
   resendVerificationSchema,
   resetPasswordSchema,
@@ -87,6 +89,70 @@ function extractIdempotencyKeyHeader(req: NextRequest): string | undefined {
   }
 
   return primary ?? alt;
+}
+
+type ClientPlatform = 'web' | 'mobile';
+
+function hasBrowserContext(req: NextRequest, env: AppEnv): boolean {
+  const browserHeaders = [
+    'origin',
+    'referer',
+    'sec-fetch-site',
+    'sec-fetch-mode',
+    'sec-fetch-dest',
+  ];
+  if (browserHeaders.some((header) => Boolean(req.headers.get(header)))) {
+    return true;
+  }
+  return Boolean(
+    getRequestCookie(req, env.ACCESS_COOKIE_NAME) ||
+    getRequestCookie(req, env.REFRESH_COOKIE_NAME) ||
+    getRequestCookie(req, env.CSRF_COOKIE_NAME),
+  );
+}
+
+function resolveClientPlatform(req: NextRequest, env: AppEnv): ClientPlatform {
+  const raw = req.headers.get('x-client-platform');
+  if (raw === null) {
+    return 'web';
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'web') {
+    return 'web';
+  }
+  if (normalized === 'mobile') {
+    if (hasBrowserContext(req, env)) {
+      throw new AppError(
+        403,
+        'NATIVE_AUTH_BROWSER_FORBIDDEN',
+        'Native mobile authentication cannot be used from browser requests.',
+      );
+    }
+    return 'mobile';
+  }
+  throw new AppError(
+    400,
+    'INVALID_CLIENT_PLATFORM',
+    'Unsupported X-Client-Platform header value. Expected "web" or "mobile".',
+  );
+}
+
+function buildMobileTokensPayload(
+  env: Pick<AppEnv, 'JWT_ACCESS_EXPIRES_IN'>,
+  tokens: {
+    accessToken: string;
+    refreshToken: string;
+    rememberMe: boolean;
+  },
+) {
+  return {
+    accessToken: tokens.accessToken,
+    refreshToken: tokens.refreshToken,
+    tokenType: 'Bearer' as const,
+    accessExpiresIn: env.JWT_ACCESS_EXPIRES_IN,
+    accessExpiresInSeconds: Math.floor(parseDurationToMs(env.JWT_ACCESS_EXPIRES_IN) / 1000),
+    rememberMe: tokens.rememberMe,
+  };
 }
 
 export function createAuthHandlers(overrides: AuthHandlerOverrides = {}) {
@@ -178,10 +244,22 @@ export function createAuthHandlers(overrides: AuthHandlerOverrides = {}) {
       envOverride: overrides.env,
       loggerOverride: overrides.logger,
     },
-    async ({ requestId, env, logger, body, meta }) => {
+    async ({ req, requestId, env, logger, body, meta }) => {
+      const platform = resolveClientPlatform(req, env);
       const input = registerSchema.parse(body);
       const authService = getAuthService(env, logger, overrides.verificationHook);
       const result = await authService.register(input, meta);
+
+      if (platform === 'mobile') {
+        return nextSuccess(requestId, 201, {
+          user: result.user,
+          verificationRequired: result.verificationRequired,
+          restrictedSession: result.restrictedSession,
+          tokens: buildMobileTokensPayload(env, result.tokens),
+          ...(result.emailDelivery ? { emailDelivery: result.emailDelivery } : {}),
+        });
+      }
+
       const res = nextSuccess(requestId, 201, {
         user: result.user,
         verificationRequired: result.verificationRequired,
@@ -289,10 +367,20 @@ export function createAuthHandlers(overrides: AuthHandlerOverrides = {}) {
       envOverride: overrides.env,
       loggerOverride: overrides.logger,
     },
-    async ({ requestId, env, logger, body, meta }) => {
+    async ({ req, requestId, env, logger, body, meta }) => {
+      const platform = resolveClientPlatform(req, env);
       const input = loginSchema.parse(body);
       const authService = getAuthService(env, logger, overrides.verificationHook);
       const result = await authService.login(input, meta);
+
+      if (platform === 'mobile') {
+        return nextSuccess(requestId, 200, {
+          user: result.user,
+          restrictedSession: Boolean(result.restrictedSession),
+          tokens: buildMobileTokensPayload(env, result.tokens),
+          ...(result.user.role !== 'member' ? { runtime: buildSafeRuntimeContext(env) } : {}),
+        });
+      }
 
       const res = nextSuccess(requestId, 200, {
         user: result.user,
@@ -318,18 +406,32 @@ export function createAuthHandlers(overrides: AuthHandlerOverrides = {}) {
       envOverride: overrides.env,
       loggerOverride: overrides.logger,
     },
-    async ({ req, requestId, env, logger, meta }) => {
-      const rawRefreshToken = getRequestCookie(req, env.REFRESH_COOKIE_NAME);
+    async ({ req, requestId, env, logger, body, meta }) => {
+      const platform = resolveClientPlatform(req, env);
+      const rawRefreshToken =
+        platform === 'mobile'
+          ? mobileRefreshSchema.parse(body).refreshToken
+          : getRequestCookie(req, env.REFRESH_COOKIE_NAME);
       const idempotencyKey = extractIdempotencyKeyHeader(req);
       const authService = getAuthService(env, logger, overrides.verificationHook);
 
       try {
         const result = await authService.refresh(rawRefreshToken, meta, { idempotencyKey });
+        const restrictedSession =
+          result.user.role === 'member' &&
+          (result.user.accountStatus === 'pending_verification' || !result.user.emailVerified);
+
+        if (platform === 'mobile') {
+          return nextSuccess(requestId, 200, {
+            user: result.user,
+            restrictedSession,
+            tokens: buildMobileTokensPayload(env, result.tokens),
+          });
+        }
+
         const res = nextSuccess(requestId, 200, {
           user: result.user,
-          restrictedSession:
-            result.user.role === 'member' &&
-            (result.user.accountStatus === 'pending_verification' || !result.user.emailVerified),
+          restrictedSession,
           csrfToken: result.tokens.csrfToken,
         });
         setAuthCookies(res, env, result.tokens);
@@ -337,12 +439,11 @@ export function createAuthHandlers(overrides: AuthHandlerOverrides = {}) {
         return res;
       } catch (err) {
         if (err instanceof AppError && TERMINAL_REFRESH_ERROR_CODES.has(err.code)) {
-          const errRes = nextSuccess(requestId, err.statusCode, {});
-          // Rebuild standard error envelope while clearing cookies
           const { handleRouteError } = await import('@/lib/http/errorHandler');
           const formatted = handleRouteError(err, requestId, logger, env.NODE_ENV === 'production');
-          clearAuthCookies(formatted, env);
-          void errRes;
+          if (platform === 'web') {
+            clearAuthCookies(formatted, env);
+          }
           return formatted;
         }
         throw err;
@@ -358,12 +459,21 @@ export function createAuthHandlers(overrides: AuthHandlerOverrides = {}) {
       envOverride: overrides.env,
       loggerOverride: overrides.logger,
     },
-    async ({ req, requestId, env, logger, auth, meta }) => {
-      const rawRefreshToken = getRequestCookie(req, env.REFRESH_COOKIE_NAME);
+    async ({ req, requestId, env, logger, auth, body, meta }) => {
+      const platform = resolveClientPlatform(req, env);
+      const rawRefreshToken =
+        platform === 'mobile'
+          ? mobileLogoutSchema.parse(body ?? {}).refreshToken
+          : getRequestCookie(req, env.REFRESH_COOKIE_NAME);
       const authService = getAuthService(env, logger, overrides.verificationHook);
       await authService.logout(rawRefreshToken, auth?.userId, meta);
+      if (platform === 'mobile' && !rawRefreshToken && auth?.userId && auth?.sessionId) {
+        await authService.revokeSession(auth.userId, auth.sessionId, meta);
+      }
       const res = nextSuccess(requestId, 200, { loggedOut: true });
-      clearAuthCookies(res, env);
+      if (platform === 'web') {
+        clearAuthCookies(res, env);
+      }
       return res;
     },
   );
@@ -376,13 +486,16 @@ export function createAuthHandlers(overrides: AuthHandlerOverrides = {}) {
       envOverride: overrides.env,
       loggerOverride: overrides.logger,
     },
-    async ({ requestId, env, logger, auth, meta }) => {
+    async ({ req, requestId, env, logger, auth, meta }) => {
+      const platform = resolveClientPlatform(req, env);
       const authService = getAuthService(env, logger, overrides.verificationHook);
       if (auth?.userId) {
         await authService.logoutAll(auth.userId, meta);
       }
       const res = nextSuccess(requestId, 200, { loggedOutAll: true });
-      clearAuthCookies(res, env);
+      if (platform === 'web') {
+        clearAuthCookies(res, env);
+      }
       return res;
     },
   );
@@ -395,13 +508,23 @@ export function createAuthHandlers(overrides: AuthHandlerOverrides = {}) {
       envOverride: overrides.env,
       loggerOverride: overrides.logger,
     },
-    async ({ requestId, env, logger, auth, body, meta }) => {
+    async ({ req, requestId, env, logger, auth, body, meta }) => {
       if (!auth) {
         throw new AppError(401, 'AUTHENTICATION_REQUIRED', 'Authentication is required.');
       }
+      const platform = resolveClientPlatform(req, env);
       const input = changePasswordSchema.parse(body);
       const authService = getAuthService(env, logger, overrides.verificationHook);
       const result = await authService.changePassword(auth.userId, input, meta);
+
+      if (platform === 'mobile') {
+        return nextSuccess(requestId, 200, {
+          user: result.user,
+          restrictedSession: Boolean(result.restrictedSession),
+          tokens: buildMobileTokensPayload(env, result.tokens),
+          ...(result.user.role !== 'member' ? { runtime: buildSafeRuntimeContext(env) } : {}),
+        });
+      }
 
       const res = nextSuccess(requestId, 200, {
         user: result.user,
@@ -461,15 +584,16 @@ export function createAuthHandlers(overrides: AuthHandlerOverrides = {}) {
       envOverride: overrides.env,
       loggerOverride: overrides.logger,
     },
-    async ({ requestId, env, logger, auth, params, meta }) => {
+    async ({ req, requestId, env, logger, auth, params, meta }) => {
       if (!auth) {
         throw new AppError(401, 'AUTHENTICATION_REQUIRED', 'Authentication is required.');
       }
+      const platform = resolveClientPlatform(req, env);
       const sessionId = params.sessionId ?? '';
       const authService = getAuthService(env, logger, overrides.verificationHook);
       const result = await authService.revokeSession(auth.userId, sessionId, meta);
       const res = nextSuccess(requestId, 200, result);
-      if (sessionId === auth.sessionId) {
+      if (platform === 'web' && sessionId === auth.sessionId) {
         clearAuthCookies(res, env);
       }
       return res;

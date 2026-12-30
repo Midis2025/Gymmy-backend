@@ -4,7 +4,7 @@ import { AppError } from '@/lib/utils/AppError';
 
 const ALLOWED_METHODS = 'GET, POST, PUT, PATCH, DELETE, OPTIONS';
 const ALLOWED_HEADERS =
-  'Content-Type, Authorization, X-Request-Id, X-CSRF-Token, Idempotency-Key, X-Idempotency-Key';
+  'Content-Type, Authorization, X-Request-Id, X-CSRF-Token, X-Client-Platform, Idempotency-Key, X-Idempotency-Key';
 const EXPOSED_HEADERS = 'X-Request-Id, X-CSRF-Token';
 
 export function validateAndBuildCorsHeaders(
