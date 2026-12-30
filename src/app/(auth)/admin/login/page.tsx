@@ -3,10 +3,10 @@
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { Eye, EyeOff, Lock, ShieldCheck } from 'lucide-react';
+import { Eye, EyeOff, Lock, MailCheck, ShieldCheck } from 'lucide-react';
 import { z } from 'zod';
 import { GymmyLogo } from '@/components/layout/GymmyLogo';
-import { getSetupStatusApi } from '@/lib/api/admin';
+import { getSetupStatusApi, resendVerificationApi } from '@/lib/api/admin';
 import { ApiClientError } from '@/lib/api/client';
 import { useAuth } from '@/lib/auth/AuthProvider';
 
@@ -26,6 +26,9 @@ export default function AdminLoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [verificationRequiredEmail, setVerificationRequiredEmail] = useState<string | null>(null);
+  const [resendingVerification, setResendingVerification] = useState(false);
+  const [resendFeedback, setResendFeedback] = useState<string | null>(null);
   const [setupRequired, setSetupRequired] = useState(false);
 
   useEffect(() => {
@@ -57,6 +60,8 @@ export default function AdminLoginPage() {
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setErrorMessage(null);
+    setVerificationRequiredEmail(null);
+    setResendFeedback(null);
 
     const parsed = loginFormSchema.safeParse({ email, password, rememberMe });
     if (!parsed.success) {
@@ -71,11 +76,30 @@ export default function AdminLoginPage() {
     } catch (err) {
       if (err instanceof ApiClientError) {
         setErrorMessage(err.message);
+        if (err.code === 'EMAIL_VERIFICATION_REQUIRED') {
+          setVerificationRequiredEmail(parsed.data.email);
+        }
       } else {
         setErrorMessage('Unable to sign in. Please try again.');
       }
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleResendVerification = async () => {
+    if (!verificationRequiredEmail) return;
+    setResendingVerification(true);
+    setResendFeedback(null);
+    try {
+      const res = await resendVerificationApi({ email: verificationRequiredEmail });
+      setResendFeedback(res.message);
+    } catch (err) {
+      setResendFeedback(
+        err instanceof ApiClientError ? err.message : 'Unable to resend verification email.',
+      );
+    } finally {
+      setResendingVerification(false);
     }
   };
 
@@ -114,7 +138,23 @@ export default function AdminLoginPage() {
               role="alert"
               className="mb-5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800"
             >
-              {errorMessage}
+              <p>{errorMessage}</p>
+              {verificationRequiredEmail ? (
+                <div className="mt-2.5">
+                  <button
+                    type="button"
+                    disabled={resendingVerification}
+                    onClick={() => void handleResendVerification()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3 py-1.5 text-xs font-semibold text-rose-800 shadow-xs ring-1 ring-rose-200 hover:bg-rose-100 disabled:opacity-50"
+                  >
+                    <MailCheck className="h-3.5 w-3.5" />
+                    {resendingVerification ? 'Sending...' : 'Resend verification email'}
+                  </button>
+                  {resendFeedback ? (
+                    <p className="mt-2 text-xs text-rose-900">{resendFeedback}</p>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           ) : null}
 
@@ -168,7 +208,7 @@ export default function AdminLoginPage() {
               </div>
             </div>
 
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <label className="flex items-center gap-2 text-sm text-slate-600">
                 <input
                   type="checkbox"
@@ -178,6 +218,12 @@ export default function AdminLoginPage() {
                 />
                 Keep me signed in
               </label>
+              <Link
+                href="/admin/forgot-password"
+                className="text-xs font-semibold text-emerald-700 hover:text-emerald-800"
+              >
+                Forgot password?
+              </Link>
             </div>
 
             <button

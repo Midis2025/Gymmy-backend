@@ -126,6 +126,26 @@ export function hashInvitationToken(rawToken: string, secret: string): string {
   return createHmac('sha256', secret).update(`invite:v1:${rawToken}`).digest('hex');
 }
 
+export function generateVerificationToken(): string {
+  return randomBytes(32).toString('base64url');
+}
+
+export function hashVerificationToken(rawToken: string, secret: string): string {
+  return createHmac('sha256', secret).update(`email-verify:v1:${rawToken}`).digest('hex');
+}
+
+export function generatePasswordResetToken(): string {
+  return randomBytes(32).toString('base64url');
+}
+
+export function hashPasswordResetToken(rawToken: string, secret: string): string {
+  return createHmac('sha256', secret).update(`password-reset:v1:${rawToken}`).digest('hex');
+}
+
+export function hashAccountIdentifier(normalizedEmail: string, secret: string): string {
+  return createHmac('sha256', secret).update(`acct-rl:v1:${normalizedEmail}`).digest('hex');
+}
+
 export function generateCsrfToken(): string {
   return randomBytes(32).toString('base64url');
 }

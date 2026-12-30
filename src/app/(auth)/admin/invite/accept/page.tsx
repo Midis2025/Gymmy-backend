@@ -36,7 +36,9 @@ function AcceptInvitationForm() {
   const searchParams = useSearchParams();
   const { setAuthenticatedUser } = useAuth();
 
+  const urlToken = searchParams.get('token');
   const [token, setToken] = useState('');
+  const [hasUrlToken, setHasUrlToken] = useState(() => Boolean(urlToken));
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -44,11 +46,14 @@ function AcceptInvitationForm() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
-    const queryToken = searchParams.get('token');
-    if (queryToken) {
-      setToken(queryToken);
+    if (urlToken) {
+      setToken(urlToken);
+      setHasUrlToken(true);
+      if (typeof window !== 'undefined' && window.location.search.includes('token=')) {
+        window.history.replaceState(null, '', window.location.pathname);
+      }
     }
-  }, [searchParams]);
+  }, [urlToken]);
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -93,7 +98,7 @@ function AcceptInvitationForm() {
       ) : null}
 
       <form onSubmit={(e) => void handleSubmit(e)} noValidate className="space-y-4">
-        {!searchParams.get('token') ? (
+        {!hasUrlToken ? (
           <div>
             <label htmlFor="invite-token" className="block text-sm font-medium text-slate-700">
               Invitation Token

@@ -278,6 +278,7 @@ export class InvitationService {
             role: 'admin',
             accountStatus: 'active',
             emailVerified: true,
+            emailVerifiedAt: now,
             passwordChangedAt: now,
             tokenVersion: 0,
           });
@@ -348,6 +349,7 @@ export class InvitationService {
         role: 'admin',
         accountStatus: 'active',
         emailVerified: true,
+        emailVerifiedAt: now,
         passwordChangedAt: now,
         tokenVersion: 0,
       });

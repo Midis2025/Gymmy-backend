@@ -249,6 +249,24 @@ const envSchema = z
       .default('gymmy_csrf'),
     AUTH_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().min(1000).max(3_600_000).default(900_000),
     AUTH_RATE_LIMIT_MAX: z.coerce.number().int().min(1).max(1000).default(20),
+    EMAIL_VERIFICATION_TTL_MS: z.coerce
+      .number()
+      .int()
+      .min(60_000)
+      .max(86_400_000)
+      .default(1_800_000),
+    EMAIL_VERIFICATION_COOLDOWN_MS: z.coerce
+      .number()
+      .int()
+      .min(1000)
+      .max(3_600_000)
+      .default(60_000),
+    EMAIL_VERIFICATION_RESEND_MAX_PER_HOUR: z.coerce.number().int().min(1).max(100).default(5),
+    PASSWORD_RESET_TTL_MS: z.coerce.number().int().min(60_000).max(86_400_000).default(1_800_000),
+    PASSWORD_RESET_COOLDOWN_MS: z.coerce.number().int().min(1000).max(3_600_000).default(60_000),
+    PASSWORD_RESET_MAX_PER_HOUR: z.coerce.number().int().min(1).max(100).default(5),
+    EMAIL_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(1000).max(30_000).default(8000),
+    EMAIL_MAX_RETRIES: z.coerce.number().int().min(0).max(5).default(2),
     RESEND_API_KEY: optionalTrimmedString(256).refine(
       (val) => val === undefined || val.length >= 10,
       { error: 'RESEND_API_KEY looks invalid' },

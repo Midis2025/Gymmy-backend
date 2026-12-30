@@ -109,8 +109,23 @@ export interface InvitationDeliveryDto {
   channel: 'resend' | 'local_dev_outbox' | 'unconfigured';
   configured: boolean;
   sent: boolean;
+  accepted?: boolean;
   message: string;
   setupPath?: string;
+}
+
+export interface EmailDeliveryResult {
+  channel: 'resend' | 'local_dev_outbox' | 'unconfigured';
+  configured: boolean;
+  /** True only when the provider accepted the request (e.g. HTTP 2xx); never implies guaranteed inbox delivery. */
+  accepted: boolean;
+  /** Alias preserved for UI/API compatibility with InvitationDeliveryDto; mirrors accepted. */
+  sent: boolean;
+  attempts: number;
+  providerMessageId?: string;
+  statusCode?: number;
+  reason?: string;
+  actionPath?: string;
 }
 
 export interface SetupStatusDto {

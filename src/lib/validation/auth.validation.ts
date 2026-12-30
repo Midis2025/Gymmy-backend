@@ -1,7 +1,31 @@
 import { z } from 'zod';
 
 const PASSWORD_MIN_LENGTH = 8;
+const RECOVERY_PASSWORD_MIN_LENGTH = 12;
 const PASSWORD_MAX_LENGTH = 128;
+
+const COMMON_COMPROMISED_PASSWORDS = new Set([
+  'password1234',
+  'password12345',
+  '123456789012',
+  '1234567890123',
+  'qwertyuiop12',
+  'qwerty123456',
+  'admin1234567',
+  'administrator',
+  'gymmyadmin123',
+  'gymmypassword',
+  'welcome12345',
+  'letmein12345',
+  'iloveyou1234',
+  'football1234',
+  'changeme1234',
+]);
+
+export function isCommonPassword(password: string): boolean {
+  const normalized = password.trim().toLowerCase();
+  return COMMON_COMPROMISED_PASSWORDS.has(normalized);
+}
 
 export const nameSchema = z
   .string()
@@ -25,6 +49,23 @@ export const strongPasswordSchema = z
   })
   .refine((val) => new Set(val).size >= 4, {
     error: 'Password is too repetitive; please choose a stronger password.',
+  });
+
+export const recoveryPasswordSchema = z
+  .string()
+  .min(
+    RECOVERY_PASSWORD_MIN_LENGTH,
+    `Password must be at least ${String(RECOVERY_PASSWORD_MIN_LENGTH)} characters.`,
+  )
+  .max(PASSWORD_MAX_LENGTH, `Password must not exceed ${String(PASSWORD_MAX_LENGTH)} characters.`)
+  .refine((val) => val.trim().length > 0, {
+    error: 'Password cannot be only whitespace.',
+  })
+  .refine((val) => new Set(val).size >= 4, {
+    error: 'Password is too repetitive; please choose a stronger password.',
+  })
+  .refine((val) => !isCommonPassword(val), {
+    error: 'This password is too common or compromised. Please choose a stronger password.',
   });
 
 export const confirmPasswordSchema = z
@@ -90,7 +131,53 @@ export const changePasswordSchema = z
     }
   });
 
+export const actionTokenSchema = z
+  .string()
+  .trim()
+  .min(20, 'Verification or reset token format is invalid.')
+  .max(256, 'Verification or reset token format is invalid.')
+  .regex(/^[A-Za-z0-9_-]+$/, 'Verification or reset token contains invalid characters.');
+
+export const verifyEmailSchema = z
+  .object({
+    token: actionTokenSchema,
+  })
+  .strict();
+
+export const resendVerificationSchema = z
+  .object({
+    email: emailSchema,
+  })
+  .strict();
+
+export const forgotPasswordSchema = z
+  .object({
+    email: emailSchema,
+  })
+  .strict();
+
+export const resetPasswordSchema = z
+  .object({
+    token: actionTokenSchema,
+    newPassword: recoveryPasswordSchema,
+    confirmNewPassword: confirmPasswordSchema,
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if (data.newPassword !== data.confirmNewPassword) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['confirmNewPassword'],
+        message: 'New passwords do not match.',
+      });
+    }
+  });
+
 export type RegisterInput = z.infer<typeof registerSchema>;
 export type InitialSetupInput = z.infer<typeof initialSetupSchema>;
 export type LoginInput = z.infer<typeof loginSchema>;
 export type ChangePasswordInput = z.infer<typeof changePasswordSchema>;
+export type VerifyEmailInput = z.infer<typeof verifyEmailSchema>;
+export type ResendVerificationInput = z.infer<typeof resendVerificationSchema>;
+export type ForgotPasswordInput = z.infer<typeof forgotPasswordSchema>;
+export type ResetPasswordInput = z.infer<typeof resetPasswordSchema>;

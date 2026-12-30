@@ -22,7 +22,14 @@ export interface IUser {
   name: string;
   email: string;
   emailVerified: boolean;
+  emailVerifiedAt?: Date | null;
+  emailVerificationTokenHash?: string | null;
+  emailVerificationExpiresAt?: Date | null;
+  emailVerificationSentAt?: Date | null;
   passwordHash: string;
+  passwordResetTokenHash?: string | null;
+  passwordResetExpiresAt?: Date | null;
+  passwordResetSentAt?: Date | null;
   role: UserRole;
   accountStatus: AccountStatus;
   bootstrapState?: BootstrapState | null;
@@ -48,6 +55,12 @@ function stripSensitiveUserFields(
 ): Record<string, unknown> {
   delete ret.passwordHash;
   delete ret.bootstrapState;
+  delete ret.emailVerificationTokenHash;
+  delete ret.emailVerificationExpiresAt;
+  delete ret.emailVerificationSentAt;
+  delete ret.passwordResetTokenHash;
+  delete ret.passwordResetExpiresAt;
+  delete ret.passwordResetSentAt;
   delete ret.__v;
   return ret;
 }
@@ -79,11 +92,41 @@ const userSchema = new Schema<IUser, UserModelType>(
       required: true,
       default: false,
     },
+    emailVerifiedAt: {
+      type: Date,
+      default: null,
+    },
+    emailVerificationTokenHash: {
+      type: String,
+      select: false,
+      default: null,
+    },
+    emailVerificationExpiresAt: {
+      type: Date,
+      default: null,
+    },
+    emailVerificationSentAt: {
+      type: Date,
+      default: null,
+    },
     passwordHash: {
       type: String,
       required: [true, 'Password hash is required'],
       select: false,
       minlength: [10, 'Password hash length is invalid'],
+    },
+    passwordResetTokenHash: {
+      type: String,
+      select: false,
+      default: null,
+    },
+    passwordResetExpiresAt: {
+      type: Date,
+      default: null,
+    },
+    passwordResetSentAt: {
+      type: Date,
+      default: null,
     },
     role: {
       type: String,
@@ -179,6 +222,22 @@ userSchema.index(
     unique: true,
     partialFilterExpression: { role: 'super_admin' },
     name: 'unique_single_super_admin_role',
+  },
+);
+userSchema.index(
+  { emailVerificationTokenHash: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { emailVerificationTokenHash: { $type: 'string' } },
+    name: 'unique_email_verification_token_hash',
+  },
+);
+userSchema.index(
+  { passwordResetTokenHash: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { passwordResetTokenHash: { $type: 'string' } },
+    name: 'unique_password_reset_token_hash',
   },
 );
 

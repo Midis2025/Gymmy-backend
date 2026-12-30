@@ -85,6 +85,10 @@ export class RouteAgent {
     this.add('GET', '/api/v1/auth/setup-status', auth.getSetupStatus);
     this.add('POST', '/api/v1/auth/initial-setup', auth.initialSetup);
     this.add('POST', '/api/v1/auth/register', auth.register);
+    this.add('POST', '/api/v1/auth/verify-email', auth.verifyEmail);
+    this.add('POST', '/api/v1/auth/resend-verification', auth.resendVerification);
+    this.add('POST', '/api/v1/auth/forgot-password', auth.forgotPassword);
+    this.add('POST', '/api/v1/auth/reset-password', auth.resetPassword);
     this.add('POST', '/api/v1/auth/login', auth.login);
     this.add('POST', '/api/v1/auth/refresh', auth.refresh);
     this.add('POST', '/api/v1/auth/logout', auth.logout);
@@ -93,12 +97,7 @@ export class RouteAgent {
     this.add('GET', '/api/v1/auth/me', auth.me);
 
     // --- auth stubs -------------------------------------------------------
-    for (const path of [
-      '/api/v1/auth/forgot-password',
-      '/api/v1/auth/reset-password',
-      '/api/v1/auth/verify-email',
-      '/api/v1/auth/sessions',
-    ]) {
+    for (const path of ['/api/v1/auth/sessions']) {
       const handlers = stub('Auth');
       this.add('GET', path, handlers.GET);
       this.add('POST', path, handlers.POST);

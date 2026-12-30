@@ -98,6 +98,48 @@ export async function changePasswordApi(input: {
   return data;
 }
 
+export async function verifyEmailApi(input: {
+  token: string;
+}): Promise<{ verified: true; message: string }> {
+  return apiRequest<{ verified: true; message: string }>('/api/v1/auth/verify-email', {
+    method: 'POST',
+    body: input,
+    skipRefresh: true,
+  });
+}
+
+export async function resendVerificationApi(input: {
+  email: string;
+}): Promise<{ accepted: true; message: string }> {
+  return apiRequest<{ accepted: true; message: string }>('/api/v1/auth/resend-verification', {
+    method: 'POST',
+    body: input,
+    skipRefresh: true,
+  });
+}
+
+export async function forgotPasswordApi(input: {
+  email: string;
+}): Promise<{ accepted: true; message: string }> {
+  return apiRequest<{ accepted: true; message: string }>('/api/v1/auth/forgot-password', {
+    method: 'POST',
+    body: input,
+    skipRefresh: true,
+  });
+}
+
+export async function resetPasswordApi(input: {
+  token: string;
+  newPassword: string;
+  confirmNewPassword: string;
+}): Promise<{ reset: true; message: string }> {
+  return apiRequest<{ reset: true; message: string }>('/api/v1/auth/reset-password', {
+    method: 'POST',
+    body: input,
+    skipRefresh: true,
+  });
+}
+
 export async function updateOwnProfileApi(input: {
   name?: string;
   fitnessLevel?: FitnessLevel;

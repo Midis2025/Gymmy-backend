@@ -82,6 +82,20 @@ describe('Core model index initialization', () => {
       expect(superAdmin?.partialFilterExpression).toEqual({ role: 'super_admin' });
       expect(users.some((i) => i.key.email === 1 && i.unique === true)).toBe(true);
 
+      const verifyIdx = users.find((i) => i.name === 'unique_email_verification_token_hash');
+      expect(verifyIdx).toBeDefined();
+      expect(verifyIdx?.unique).toBe(true);
+      expect(verifyIdx?.partialFilterExpression).toEqual({
+        emailVerificationTokenHash: { $type: 'string' },
+      });
+
+      const resetIdx = users.find((i) => i.name === 'unique_password_reset_token_hash');
+      expect(resetIdx).toBeDefined();
+      expect(resetIdx?.unique).toBe(true);
+      expect(resetIdx?.partialFilterExpression).toEqual({
+        passwordResetTokenHash: { $type: 'string' },
+      });
+
       // TTL indexes bound unbounded growth; without them recovery records and
       // rate-limit buckets would persist forever.
       for (const collection of ['sessions', 'refresh_recoveries', 'rate_limits']) {

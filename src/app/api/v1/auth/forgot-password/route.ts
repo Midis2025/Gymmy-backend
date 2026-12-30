@@ -1,12 +1,8 @@
-import { createUnimplementedRouteHandlers } from '@/lib/api-handlers/stubs.handlers';
+import { createAuthHandlers } from '@/lib/api-handlers/auth.handlers';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-const handlers = createUnimplementedRouteHandlers({
-  groupName: 'Account recovery and session management',
-  scheduledStage: 'Stage 4.2',
-});
-export const GET = handlers.GET;
-export const POST = handlers.POST;
+const handlers = createAuthHandlers();
+export const POST = handlers.forgotPassword;
 export const OPTIONS = handlers.OPTIONS;

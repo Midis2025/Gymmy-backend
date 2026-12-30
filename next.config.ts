@@ -15,6 +15,12 @@ const cspDirectives = [
   "connect-src 'self'",
 ].join('; ');
 
+const TOKEN_LANDING_PATHS = [
+  '/admin/verify-email',
+  '/admin/reset-password',
+  '/admin/invite/accept',
+] as const;
+
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
@@ -43,6 +49,13 @@ const nextConfig: NextConfig = {
             : []),
         ],
       },
+      ...TOKEN_LANDING_PATHS.map((source) => ({
+        source,
+        headers: [
+          { key: 'Referrer-Policy', value: 'no-referrer' },
+          { key: 'Cache-Control', value: 'no-store' },
+        ],
+      })),
     ];
   },
 };

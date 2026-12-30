@@ -9,14 +9,19 @@ import { getRequestCookie } from '@/lib/http/security';
 import { AppError } from '@/lib/utils/AppError';
 import {
   changePasswordSchema,
+  forgotPasswordSchema,
   initialSetupSchema,
   loginSchema,
   registerSchema,
+  resendVerificationSchema,
+  resetPasswordSchema,
+  verifyEmailSchema,
 } from '@/lib/validation/auth.validation';
 import { RefreshRecoveryRepository } from '@/repositories/refresh-recovery.repository';
 import { SessionRepository } from '@/repositories/session.repository';
 import { AuditLogService } from '@/services/audit-log.service';
 import { AuthService, type EmailVerificationHook } from '@/services/auth.service';
+import { EmailService } from '@/services/email.service';
 import {
   inspectExistingSuperAdminState,
   provisionInitialSuperAdminFromWeb,
@@ -52,7 +57,15 @@ function getAuthService(
   const sessionRepo = new SessionRepository();
   const recoveryRepo = new RefreshRecoveryRepository();
   const auditService = new AuditLogService(logger);
-  const service = new AuthService(env, sessionRepo, auditService, verificationHook, recoveryRepo);
+  const emailService = new EmailService(env, logger);
+  const service = new AuthService(
+    env,
+    sessionRepo,
+    auditService,
+    verificationHook,
+    recoveryRepo,
+    emailService,
+  );
   if (!verificationHook) {
     authServiceByEnv.set(env, service);
   }
@@ -168,6 +181,88 @@ export function createAuthHandlers(overrides: AuthHandlerOverrides = {}) {
       const authService = getAuthService(env, logger, overrides.verificationHook);
       const result = await authService.register(input, meta);
       return nextSuccess(requestId, 201, result);
+    },
+  );
+
+  const verifyEmail = createApiHandler(
+    {
+      requireDb: true,
+      csrfMode: 'exempt',
+      rateLimit: (env) => ({
+        windowMs: env.AUTH_RATE_LIMIT_WINDOW_MS,
+        max: env.AUTH_RATE_LIMIT_MAX,
+        keyPrefix: 'auth-verify-email',
+      }),
+      envOverride: overrides.env,
+      loggerOverride: overrides.logger,
+    },
+    async ({ requestId, env, logger, body, meta }) => {
+      const input = verifyEmailSchema.parse(body);
+      const authService = getAuthService(env, logger, overrides.verificationHook);
+      const result = await authService.verifyEmail(input, meta);
+      return nextSuccess(requestId, 200, result);
+    },
+  );
+
+  const resendVerification = createApiHandler(
+    {
+      requireDb: true,
+      csrfMode: 'exempt',
+      rateLimit: (env) => ({
+        windowMs: env.AUTH_RATE_LIMIT_WINDOW_MS,
+        max: env.AUTH_RATE_LIMIT_MAX,
+        keyPrefix: 'auth-resend-verify-ip',
+      }),
+      envOverride: overrides.env,
+      loggerOverride: overrides.logger,
+    },
+    async ({ requestId, env, logger, body, meta }) => {
+      const input = resendVerificationSchema.parse(body);
+      const authService = getAuthService(env, logger, overrides.verificationHook);
+      const result = await authService.resendVerification(input, meta);
+      return nextSuccess(requestId, 200, result);
+    },
+  );
+
+  const forgotPassword = createApiHandler(
+    {
+      requireDb: true,
+      csrfMode: 'exempt',
+      rateLimit: (env) => ({
+        windowMs: env.AUTH_RATE_LIMIT_WINDOW_MS,
+        max: env.AUTH_RATE_LIMIT_MAX,
+        keyPrefix: 'auth-forgot-pwd-ip',
+      }),
+      envOverride: overrides.env,
+      loggerOverride: overrides.logger,
+    },
+    async ({ requestId, env, logger, body, meta }) => {
+      const input = forgotPasswordSchema.parse(body);
+      const authService = getAuthService(env, logger, overrides.verificationHook);
+      const result = await authService.forgotPassword(input, meta);
+      return nextSuccess(requestId, 200, result);
+    },
+  );
+
+  const resetPassword = createApiHandler(
+    {
+      requireDb: true,
+      csrfMode: 'exempt',
+      rateLimit: (env) => ({
+        windowMs: env.AUTH_RATE_LIMIT_WINDOW_MS,
+        max: env.AUTH_RATE_LIMIT_MAX,
+        keyPrefix: 'auth-reset-pwd-ip',
+      }),
+      envOverride: overrides.env,
+      loggerOverride: overrides.logger,
+    },
+    async ({ requestId, env, logger, body, meta }) => {
+      const input = resetPasswordSchema.parse(body);
+      const authService = getAuthService(env, logger, overrides.verificationHook);
+      const result = await authService.resetPassword(input, meta);
+      const res = nextSuccess(requestId, 200, result);
+      clearAuthCookies(res, env);
+      return res;
     },
   );
 
@@ -320,6 +415,10 @@ export function createAuthHandlers(overrides: AuthHandlerOverrides = {}) {
     getSetupStatus,
     initialSetup,
     register,
+    verifyEmail,
+    resendVerification,
+    forgotPassword,
+    resetPassword,
     login,
     refresh,
     logout,

@@ -6,28 +6,39 @@ import {
   deriveRecoveryEncryptionKey,
   encryptRecoveryPayload,
   generateCsrfToken,
+  generatePasswordResetToken,
   generateRefreshToken,
+  generateVerificationToken,
+  hashAccountIdentifier,
   hashIdempotencyKey,
+  hashPasswordResetToken,
   hashRefreshToken,
+  hashVerificationToken,
   parseDurationToMs,
   signAccessToken,
   validateIdempotencyKey,
 } from '@/lib/auth/token.utils';
 import type { AppEnv } from '@/lib/config/env';
+import { enforceRateLimit } from '@/lib/http/rateLimit';
 import { toUserPublicDto } from '@/lib/users/user.mapper';
 import { AppError } from '@/lib/utils/AppError';
 import type {
   ChangePasswordInput,
+  ForgotPasswordInput,
   LoginInput,
   RegisterInput,
+  ResendVerificationInput,
+  ResetPasswordInput,
+  VerifyEmailInput,
 } from '@/lib/validation/auth.validation';
 import type { IRefreshRecovery } from '@/models/refresh-recovery.model';
 import type { ISession } from '@/models/session.model';
 import { UserModel, normalizeEmail, type IUser } from '@/models/user.model';
 import { RefreshRecoveryRepository } from '@/repositories/refresh-recovery.repository';
 import { SessionRepository } from '@/repositories/session.repository';
-import type { UserPublicDto } from '@/types/api';
+import type { EmailDeliveryResult, UserPublicDto } from '@/types/api';
 import { AuditLogService } from './audit-log.service';
+import { EmailService } from './email.service';
 
 export interface EmailVerificationHook {
   onUserRegistered(user: UserPublicDto): Promise<void>;
@@ -62,6 +73,22 @@ export interface AuthSessionResult {
 export interface RegisterResult {
   user: UserPublicDto;
   verificationRequired: true;
+  emailDelivery?: Pick<EmailDeliveryResult, 'channel' | 'configured' | 'accepted' | 'sent'>;
+}
+
+export interface VerifyEmailResult {
+  verified: true;
+  message: string;
+}
+
+export interface GenericEmailActionResult {
+  accepted: true;
+  message: string;
+}
+
+export interface ResetPasswordResult {
+  reset: true;
+  message: string;
 }
 
 interface InFlightRefreshEntry {
@@ -97,6 +124,7 @@ export class AuthService {
     private readonly auditService = new AuditLogService(),
     private readonly verificationHook: EmailVerificationHook = noopEmailVerificationHook,
     private readonly recoveryRepo = new RefreshRecoveryRepository(),
+    private readonly emailService = new EmailService(env),
   ) {}
 
   private computeSessionExpiry(now: Date, rememberMe: boolean): Date {
@@ -183,6 +211,15 @@ export class AuthService {
     }
 
     const passwordHash = await hashPassword(input.password);
+    const now = new Date();
+    const rawVerificationToken = generateVerificationToken();
+    const verificationTokenHash = hashVerificationToken(
+      rawVerificationToken,
+      this.env.REFRESH_TOKEN_SECRET,
+    );
+    const verificationExpiresAt = new Date(
+      now.getTime() + (this.env.EMAIL_VERIFICATION_TTL_MS ?? 1_800_000),
+    );
 
     let createdUser;
     try {
@@ -193,6 +230,10 @@ export class AuthService {
         role: 'member',
         accountStatus: 'pending_verification',
         emailVerified: false,
+        emailVerifiedAt: null,
+        emailVerificationTokenHash: verificationTokenHash,
+        emailVerificationExpiresAt: verificationExpiresAt,
+        emailVerificationSentAt: now,
       });
     } catch (err) {
       if (isDuplicateKeyError(err)) {
@@ -220,11 +261,449 @@ export class AuthService {
       userAgent: ctx.userAgent,
     });
 
+    const delivery = await this.emailService.sendEmailVerification({
+      toEmail: createdUser.email,
+      toName: createdUser.name,
+      rawToken: rawVerificationToken,
+      expiresAt: verificationExpiresAt,
+      idempotencyKey: `verify-reg:${createdUser._id.toString()}:${String(now.getTime())}`,
+    });
+
+    if (delivery.configured && !delivery.accepted) {
+      // Clear cooldown timestamp so transient provider outages do not block user resend attempts
+      await UserModel.updateOne(
+        { _id: createdUser._id },
+        { $set: { emailVerificationSentAt: null } },
+      ).catch(() => undefined);
+      await this.auditService.record({
+        actorUserId: createdUser._id,
+        action: 'AUTH_VERIFICATION_EMAIL_FAILED',
+        targetType: 'User',
+        targetId: createdUser._id.toString(),
+        metadata: { reason: delivery.reason ?? 'provider_delivery_failed' },
+        ipAddress: ctx.ipAddress,
+        userAgent: ctx.userAgent,
+      });
+    }
+
     await this.verificationHook.onUserRegistered(userDto);
 
     return {
       user: userDto,
       verificationRequired: true,
+      emailDelivery: {
+        channel: delivery.channel,
+        configured: delivery.configured,
+        accepted: delivery.accepted,
+        sent: delivery.sent,
+      },
+    };
+  }
+
+  async verifyEmail(input: VerifyEmailInput, ctx: RequestMetaContext): Promise<VerifyEmailResult> {
+    const now = new Date();
+    const tokenHash = hashVerificationToken(input.token, this.env.REFRESH_TOKEN_SECRET);
+
+    const verifiedUser = await UserModel.findOneAndUpdate(
+      {
+        emailVerificationTokenHash: tokenHash,
+        emailVerificationExpiresAt: { $gt: now },
+        accountStatus: { $ne: 'suspended' },
+      },
+      {
+        $set: {
+          emailVerified: true,
+          emailVerifiedAt: now,
+          accountStatus: 'active',
+          emailVerificationTokenHash: null,
+          emailVerificationExpiresAt: null,
+        },
+      },
+      { returnDocument: 'after' },
+    );
+
+    if (!verifiedUser) {
+      const candidate = await UserModel.findOne({ emailVerificationTokenHash: tokenHash })
+        .select('accountStatus emailVerificationExpiresAt')
+        .lean();
+
+      if (candidate?.accountStatus === 'suspended') {
+        await this.auditService.record({
+          actorUserId: candidate._id,
+          action: 'AUTH_EMAIL_VERIFICATION_BLOCKED',
+          targetType: 'User',
+          targetId: candidate._id.toString(),
+          metadata: { reason: 'account_suspended' },
+          ipAddress: ctx.ipAddress,
+          userAgent: ctx.userAgent,
+        });
+        throw new AppError(
+          403,
+          'ACCOUNT_SUSPENDED',
+          'Your account has been suspended. Please contact support.',
+        );
+      }
+
+      if (candidate) {
+        await this.auditService.record({
+          actorUserId: candidate._id,
+          action: 'AUTH_EMAIL_VERIFICATION_FAILED',
+          targetType: 'User',
+          targetId: candidate._id.toString(),
+          metadata: { reason: 'token_expired' },
+          ipAddress: ctx.ipAddress,
+          userAgent: ctx.userAgent,
+        });
+      }
+
+      throw new AppError(
+        400,
+        'INVALID_OR_EXPIRED_VERIFICATION_TOKEN',
+        'This verification link is invalid or has expired. Please request a new one.',
+      );
+    }
+
+    await this.auditService.record({
+      actorUserId: verifiedUser._id,
+      action: 'AUTH_EMAIL_VERIFIED',
+      targetType: 'User',
+      targetId: verifiedUser._id.toString(),
+      metadata: { role: verifiedUser.role },
+      ipAddress: ctx.ipAddress,
+      userAgent: ctx.userAgent,
+    });
+
+    return {
+      verified: true,
+      message: 'Email verified successfully. You can now sign in.',
+    };
+  }
+
+  async resendVerification(
+    input: ResendVerificationInput,
+    ctx: RequestMetaContext,
+  ): Promise<GenericEmailActionResult> {
+    const normalizedEmail = normalizeEmail(input.email);
+    const accountHash = hashAccountIdentifier(normalizedEmail, this.env.REFRESH_TOKEN_SECRET);
+
+    // Enforce per-account hourly rate limit BEFORE database lookup to eliminate enumeration via 429 side-channel
+    await enforceRateLimit(accountHash, {
+      windowMs: 3_600_000,
+      max: this.env.EMAIL_VERIFICATION_RESEND_MAX_PER_HOUR ?? 5,
+      keyPrefix: 'auth-resend-verify-acct',
+    });
+
+    const user = await UserModel.findOne({ email: normalizedEmail })
+      .select('_id name email emailVerified accountStatus emailVerificationSentAt')
+      .lean();
+
+    if (user && !user.emailVerified && user.accountStatus === 'pending_verification') {
+      const now = new Date();
+      const cooldownMs = this.env.EMAIL_VERIFICATION_COOLDOWN_MS ?? 60_000;
+      const cooldownCutoff = new Date(now.getTime() - cooldownMs);
+      const rawVerificationToken = generateVerificationToken();
+      const verificationTokenHash = hashVerificationToken(
+        rawVerificationToken,
+        this.env.REFRESH_TOKEN_SECRET,
+      );
+      const verificationExpiresAt = new Date(
+        now.getTime() + (this.env.EMAIL_VERIFICATION_TTL_MS ?? 1_800_000),
+      );
+
+      // Atomic cooldown claim prevents concurrent double-sends from overwriting each other's tokens
+      const previousDoc = await UserModel.findOneAndUpdate(
+        {
+          _id: user._id,
+          emailVerified: false,
+          accountStatus: 'pending_verification',
+          $or: [
+            { emailVerificationSentAt: null },
+            { emailVerificationSentAt: { $exists: false } },
+            { emailVerificationSentAt: { $lte: cooldownCutoff } },
+          ],
+        },
+        {
+          $set: {
+            emailVerificationTokenHash: verificationTokenHash,
+            emailVerificationExpiresAt: verificationExpiresAt,
+            emailVerificationSentAt: now,
+          },
+        },
+        { returnDocument: 'before' },
+      )
+        .select('+emailVerificationTokenHash emailVerificationExpiresAt')
+        .lean();
+
+      if (!previousDoc) {
+        await this.auditService.record({
+          actorUserId: user._id,
+          action: 'AUTH_VERIFICATION_RESEND_COOLDOWN',
+          targetType: 'User',
+          targetId: user._id.toString(),
+          metadata: {},
+          ipAddress: ctx.ipAddress,
+          userAgent: ctx.userAgent,
+        });
+      } else {
+        const delivery = await this.emailService.sendResendVerification({
+          toEmail: user.email,
+          toName: user.name,
+          rawToken: rawVerificationToken,
+          expiresAt: verificationExpiresAt,
+          idempotencyKey: `verify-resend:${user._id.toString()}:${String(now.getTime())}`,
+        });
+
+        if (delivery.configured && !delivery.accepted) {
+          const prevHash = previousDoc.emailVerificationTokenHash ?? null;
+          const prevExp = previousDoc.emailVerificationExpiresAt ?? null;
+          const restorePrevious = Boolean(prevHash) && prevExp !== null && new Date(prevExp) > now;
+
+          await UserModel.updateOne(
+            { _id: user._id, emailVerificationTokenHash: verificationTokenHash },
+            {
+              $set: {
+                emailVerificationTokenHash: restorePrevious ? prevHash : null,
+                emailVerificationExpiresAt: restorePrevious ? prevExp : null,
+                emailVerificationSentAt: null,
+              },
+            },
+          ).catch(() => undefined);
+          await this.auditService.record({
+            actorUserId: user._id,
+            action: 'AUTH_VERIFICATION_EMAIL_FAILED',
+            targetType: 'User',
+            targetId: user._id.toString(),
+            metadata: { reason: delivery.reason ?? 'provider_delivery_failed' },
+            ipAddress: ctx.ipAddress,
+            userAgent: ctx.userAgent,
+          });
+        } else {
+          await this.auditService.record({
+            actorUserId: user._id,
+            action: 'AUTH_VERIFICATION_RESENT',
+            targetType: 'User',
+            targetId: user._id.toString(),
+            metadata: { channel: delivery.channel, accepted: delivery.accepted },
+            ipAddress: ctx.ipAddress,
+            userAgent: ctx.userAgent,
+          });
+        }
+      }
+    }
+
+    return {
+      accepted: true,
+      message: 'If an unverified account exists for this email, a verification link has been sent.',
+    };
+  }
+
+  async forgotPassword(
+    input: ForgotPasswordInput,
+    ctx: RequestMetaContext,
+  ): Promise<GenericEmailActionResult> {
+    const normalizedEmail = normalizeEmail(input.email);
+    const accountHash = hashAccountIdentifier(normalizedEmail, this.env.REFRESH_TOKEN_SECRET);
+
+    // Enforce per-account hourly rate limit BEFORE database lookup to eliminate enumeration via 429 side-channel
+    await enforceRateLimit(accountHash, {
+      windowMs: 3_600_000,
+      max: this.env.PASSWORD_RESET_MAX_PER_HOUR ?? 5,
+      keyPrefix: 'auth-forgot-pwd-acct',
+    });
+
+    const user = await UserModel.findOne({ email: normalizedEmail })
+      .select('_id name email accountStatus passwordResetSentAt')
+      .lean();
+
+    if (user && user.accountStatus !== 'suspended') {
+      const now = new Date();
+      const cooldownMs = this.env.PASSWORD_RESET_COOLDOWN_MS ?? 60_000;
+      const cooldownCutoff = new Date(now.getTime() - cooldownMs);
+      const rawResetToken = generatePasswordResetToken();
+      const resetTokenHash = hashPasswordResetToken(rawResetToken, this.env.REFRESH_TOKEN_SECRET);
+      const resetExpiresAt = new Date(
+        now.getTime() + (this.env.PASSWORD_RESET_TTL_MS ?? 1_800_000),
+      );
+
+      // Atomic cooldown claim prevents concurrent double-sends from overwriting each other's tokens
+      const previousDoc = await UserModel.findOneAndUpdate(
+        {
+          _id: user._id,
+          accountStatus: { $ne: 'suspended' },
+          $or: [
+            { passwordResetSentAt: null },
+            { passwordResetSentAt: { $exists: false } },
+            { passwordResetSentAt: { $lte: cooldownCutoff } },
+          ],
+        },
+        {
+          $set: {
+            passwordResetTokenHash: resetTokenHash,
+            passwordResetExpiresAt: resetExpiresAt,
+            passwordResetSentAt: now,
+          },
+        },
+        { returnDocument: 'before' },
+      )
+        .select('+passwordResetTokenHash passwordResetExpiresAt')
+        .lean();
+
+      if (!previousDoc) {
+        await this.auditService.record({
+          actorUserId: user._id,
+          action: 'AUTH_PASSWORD_RESET_COOLDOWN',
+          targetType: 'User',
+          targetId: user._id.toString(),
+          metadata: {},
+          ipAddress: ctx.ipAddress,
+          userAgent: ctx.userAgent,
+        });
+      } else {
+        const delivery = await this.emailService.sendPasswordReset({
+          toEmail: user.email,
+          toName: user.name,
+          rawToken: rawResetToken,
+          expiresAt: resetExpiresAt,
+          idempotencyKey: `pwd-reset:${user._id.toString()}:${String(now.getTime())}`,
+        });
+
+        if (delivery.configured && !delivery.accepted) {
+          const prevHash = previousDoc.passwordResetTokenHash ?? null;
+          const prevExp = previousDoc.passwordResetExpiresAt ?? null;
+          const restorePrevious = Boolean(prevHash) && prevExp !== null && new Date(prevExp) > now;
+
+          await UserModel.updateOne(
+            { _id: user._id, passwordResetTokenHash: resetTokenHash },
+            {
+              $set: {
+                passwordResetTokenHash: restorePrevious ? prevHash : null,
+                passwordResetExpiresAt: restorePrevious ? prevExp : null,
+                passwordResetSentAt: null,
+              },
+            },
+          ).catch(() => undefined);
+          await this.auditService.record({
+            actorUserId: user._id,
+            action: 'AUTH_PASSWORD_RESET_EMAIL_FAILED',
+            targetType: 'User',
+            targetId: user._id.toString(),
+            metadata: { reason: delivery.reason ?? 'provider_delivery_failed' },
+            ipAddress: ctx.ipAddress,
+            userAgent: ctx.userAgent,
+          });
+        } else {
+          await this.auditService.record({
+            actorUserId: user._id,
+            action: 'AUTH_PASSWORD_RESET_REQUESTED',
+            targetType: 'User',
+            targetId: user._id.toString(),
+            metadata: { channel: delivery.channel, accepted: delivery.accepted },
+            ipAddress: ctx.ipAddress,
+            userAgent: ctx.userAgent,
+          });
+        }
+      }
+    }
+
+    return {
+      accepted: true,
+      message: 'If an account matches this email, a password reset link has been sent.',
+    };
+  }
+
+  async resetPassword(
+    input: ResetPasswordInput,
+    ctx: RequestMetaContext,
+  ): Promise<ResetPasswordResult> {
+    const now = new Date();
+    const tokenHash = hashPasswordResetToken(input.token, this.env.REFRESH_TOKEN_SECRET);
+    const newPasswordHash = await hashPassword(input.newPassword);
+
+    const updatedUser = await UserModel.findOneAndUpdate(
+      {
+        passwordResetTokenHash: tokenHash,
+        passwordResetExpiresAt: { $gt: now },
+        accountStatus: { $ne: 'suspended' },
+      },
+      {
+        $set: {
+          passwordHash: newPasswordHash,
+          passwordChangedAt: now,
+          passwordResetTokenHash: null,
+          passwordResetExpiresAt: null,
+        },
+        $inc: { tokenVersion: 1 },
+      },
+      { returnDocument: 'after' },
+    );
+
+    if (!updatedUser) {
+      const candidate = await UserModel.findOne({ passwordResetTokenHash: tokenHash })
+        .select('accountStatus passwordResetExpiresAt')
+        .lean();
+
+      if (candidate?.accountStatus === 'suspended') {
+        await this.auditService.record({
+          actorUserId: candidate._id,
+          action: 'AUTH_PASSWORD_RESET_BLOCKED',
+          targetType: 'User',
+          targetId: candidate._id.toString(),
+          metadata: { reason: 'account_suspended' },
+          ipAddress: ctx.ipAddress,
+          userAgent: ctx.userAgent,
+        });
+        throw new AppError(
+          403,
+          'ACCOUNT_SUSPENDED',
+          'Your account has been suspended. Please contact support.',
+        );
+      }
+
+      if (candidate) {
+        await this.auditService.record({
+          actorUserId: candidate._id,
+          action: 'AUTH_PASSWORD_RESET_FAILED',
+          targetType: 'User',
+          targetId: candidate._id.toString(),
+          metadata: { reason: 'token_expired' },
+          ipAddress: ctx.ipAddress,
+          userAgent: ctx.userAgent,
+        });
+      }
+
+      throw new AppError(
+        400,
+        'INVALID_OR_EXPIRED_RESET_TOKEN',
+        'This password reset link is invalid or has expired. Please request a new one.',
+      );
+    }
+
+    const revokedSessions = await this.sessionRepo.revokeAllForUser(updatedUser._id, now);
+    await this.recoveryRepo.deleteByUserId(updatedUser._id);
+
+    await this.auditService.record({
+      actorUserId: updatedUser._id,
+      action: 'AUTH_PASSWORD_RESET_SUCCESS',
+      targetType: 'User',
+      targetId: updatedUser._id.toString(),
+      metadata: { revokedSessions },
+      ipAddress: ctx.ipAddress,
+      userAgent: ctx.userAgent,
+    });
+
+    await this.emailService
+      .sendPasswordChangedNotification({
+        toEmail: updatedUser.email,
+        toName: updatedUser.name,
+        source: 'password_reset',
+        occurredAt: now,
+        idempotencyKey: `pwd-changed-reset:${updatedUser._id.toString()}:${String(now.getTime())}`,
+      })
+      .catch(() => undefined);
+
+    return {
+      reset: true,
+      message: 'Your password has been reset. Please sign in with your new password.',
     };
   }
 
@@ -1078,6 +1557,16 @@ export class AuthService {
       ipAddress: ctx.ipAddress,
       userAgent: ctx.userAgent,
     });
+
+    await this.emailService
+      .sendPasswordChangedNotification({
+        toEmail: updatedUser.email,
+        toName: updatedUser.name,
+        source: 'password_change',
+        occurredAt: now,
+        idempotencyKey: `pwd-changed:${updatedUser._id.toString()}:${String(now.getTime())}`,
+      })
+      .catch(() => undefined);
 
     return {
       user: toUserPublicDto(updatedUser.toObject()),
