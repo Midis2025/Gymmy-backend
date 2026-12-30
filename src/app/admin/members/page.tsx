@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { ChevronLeft, ChevronRight, Eye, RefreshCw, Search, ShieldAlert } from 'lucide-react';
 import { AdminGuard } from '@/components/admin/AdminGuard';
 import { AdminShell } from '@/components/admin/AdminShell';
+import { TestDataPill } from '@/components/admin/BillingShared';
 import { useToast } from '@/components/ui/ToastProvider';
 import { getAdminMemberAnalyticsApi, listAdminMembersApi } from '@/lib/api/admin';
 import { ApiClientError } from '@/lib/api/client';
@@ -409,7 +410,10 @@ export default function AdminMembersPage() {
                   members.map((m) => (
                     <tr key={m.id} className="hover:bg-slate-50">
                       <td className="px-4 py-3">
-                        <p className="font-medium text-slate-900">{m.name}</p>
+                        <p className="font-medium text-slate-900">
+                          {m.name}
+                          <TestDataPill isTestData={m.isTestData} />
+                        </p>
                         <p className="text-xs text-slate-500">{m.email}</p>
                       </td>
                       <td className="px-4 py-3">

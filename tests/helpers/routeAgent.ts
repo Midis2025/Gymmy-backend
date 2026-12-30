@@ -11,7 +11,9 @@ import { createCatalogueHandlers } from '@/lib/api-handlers/catalogue.handlers';
 import { createHealthHandlers } from '@/lib/api-handlers/health.handlers';
 import { createInvitationHandlers } from '@/lib/api-handlers/invitations.handlers';
 import { createMemberHandlers } from '@/lib/api-handlers/member.handlers';
+import { createOperationsHandlers } from '@/lib/api-handlers/operations.handlers';
 import { createNotFoundRouteHandlers } from '@/lib/api-handlers/stubs.handlers';
+import { createTestDataHandlers } from '@/lib/api-handlers/test-data.handlers';
 import { createUserHandlers } from '@/lib/api-handlers/users.handlers';
 import { createWorkoutHandlers } from '@/lib/api-handlers/workout.handlers';
 import type { AppEnv } from '@/lib/config/env';
@@ -19,6 +21,7 @@ import type { EmailVerificationHook } from '@/services/auth.service';
 import type { MembershipStateProvider } from '@/services/entitlement.service';
 import type { RefundProvider } from '@/services/refund.provider';
 import type { EnquiryMailService } from '@/services/enquiry-mail.service';
+import type { RenewalNotifier } from '@/services/jobs/renewal-reminder.job';
 import type { VerificationIssuer } from '@/services/verification-oversight.service';
 import { callRoute, type RouteHandler, type RouteResponse } from './routeClient';
 
@@ -38,6 +41,7 @@ export interface AgentOverrides {
   refundProvider?: RefundProvider;
   verificationIssuer?: VerificationIssuer;
   mailService?: EnquiryMailService;
+  renewalNotifier?: RenewalNotifier;
   version?: string;
 }
 
@@ -76,6 +80,7 @@ export class RouteAgent {
       refundProvider,
       verificationIssuer,
       mailService,
+      renewalNotifier,
       version,
     } = overrides;
 
@@ -95,6 +100,13 @@ export class RouteAgent {
     });
     const billingAdmin = createBillingAdminHandlers({ env, logger, refundProvider });
     const analytics = createAnalyticsHandlers({ env, logger });
+    const testData = createTestDataHandlers({ env, logger });
+    const operations = createOperationsHandlers({
+      env,
+      logger,
+      renewalNotifier,
+      mailService,
+    });
     const cms = createCmsHandlers({ env, logger });
     const enquiries = createEnquiryHandlers({ env, logger, mailService });
     const health = createHealthHandlers({ env, logger, version });
@@ -255,6 +267,17 @@ export class RouteAgent {
     // Phase 6.4 — platform analytics and secure CSV exports.
     this.add('GET', '/api/v1/admin/analytics', analytics.getAnalytics);
     this.add('GET', '/api/v1/admin/exports/:kind', analytics.exportCsv);
+
+    // Phase 6.5 — operational diagnostics and background jobs.
+    this.add('GET', '/api/v1/admin/operations', operations.getOperations);
+    this.add('GET', '/api/v1/admin/jobs', operations.listJobs);
+    this.add('POST', '/api/v1/admin/jobs/:jobName', operations.runJob);
+
+    // Phase 6 — synthetic test-data management.
+    this.add('GET', '/api/v1/admin/test-data', testData.getSummary);
+    this.add('GET', '/api/v1/admin/test-data/users', testData.listTestUsers);
+    this.add('POST', '/api/v1/admin/test-data/preview', testData.previewDeletion);
+    this.add('POST', '/api/v1/admin/test-data/delete', testData.deleteTestUsers);
   }
 
   private add(method: string, path: string, handler: RouteHandler): void {

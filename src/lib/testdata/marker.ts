@@ -23,6 +23,17 @@ import type { Schema } from 'mongoose';
  * anything but the approved development database.
  */
 
+/**
+ * The one batch the development seed writes.
+ *
+ * Fixed rather than generated, so re-running the seed recognises its own work
+ * instead of accumulating a new batch each time.
+ */
+export const TEST_DATA_BATCH_ID = 'gymmy-dev-batch-001';
+
+/** Which process wrote the record. Recorded so a reader can find the source. */
+export const TEST_DATA_SEED_SOURCE = 'scripts/seed-test-data.ts';
+
 /** Which part of the synthetic fixture a record belongs to. */
 export const TEST_DATA_CATEGORIES = [
   'member',

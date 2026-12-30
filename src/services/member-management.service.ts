@@ -462,6 +462,9 @@ export class MemberManagementService {
         name: user.name,
         email: user.email,
         registeredAt: user.createdAt.toISOString(),
+        // Carried through so the directory can show synthetic members as
+        // synthetic rather than leaving an administrator to guess.
+        isTestData: user.isTestData === true,
         emailVerified: user.emailVerified,
         accountStatus: user.accountStatus,
         lastActivityAt: activityByUser.get(key)?.toISOString() ?? null,

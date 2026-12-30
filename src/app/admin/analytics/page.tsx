@@ -177,7 +177,10 @@ function AnalyticsContent() {
             <div className="grid gap-3 sm:grid-cols-3 lg:grid-cols-5">
               <StatCard label="Total" value={analytics.members.total} hint="Excludes deleted" />
               <StatCard label="Verified" value={analytics.members.verified} />
-              <StatCard label="Pending verification" value={analytics.members.pendingVerification} />
+              <StatCard
+                label="Pending verification"
+                value={analytics.members.pendingVerification}
+              />
               <StatCard label="Active" value={analytics.members.active} />
               <StatCard label="Suspended" value={analytics.members.suspended} />
               <StatCard

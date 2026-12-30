@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createHealthHandlers } from '@/lib/api-handlers/health.handlers';
-import type { DatabaseProbe } from '@/lib/db/database';
+import type { DatabaseManager, DatabaseProbe } from '@/lib/db/database';
 import { callRoute, expectSuccessEnvelope } from './helpers/routeClient';
 import { createTestEnv } from './helpers/testEnv';
 
@@ -15,6 +15,40 @@ const probeOf = (health: Awaited<ReturnType<DatabaseProbe['getHealth']>>): Datab
   getHealth: () => Promise.resolve(health),
   disconnect: () => Promise.resolve(),
 });
+
+type Health = Awaited<ReturnType<DatabaseProbe['getHealth']>>;
+
+/**
+ * A connection manager whose reported health depends on whether `connect()` has
+ * run, which is the difference between a cold serverless instance and a database
+ * that is genuinely unreachable. `connectCalls` lets a test assert that the
+ * route connected before it reported.
+ */
+function managerOf(options: {
+  beforeConnect: Health;
+  afterConnect?: Health;
+  connectError?: Error;
+}): DatabaseManager & { connectCalls: number } {
+  const manager = {
+    connectCalls: 0,
+    connect: async (): Promise<void> => {
+      manager.connectCalls += 1;
+      if (options.connectError) {
+        throw options.connectError;
+      }
+      await Promise.resolve();
+    },
+    getHealth: (): Promise<Health> =>
+      Promise.resolve(
+        manager.connectCalls > 0 && options.afterConnect
+          ? options.afterConnect
+          : options.beforeConnect,
+      ),
+    getStatus: () => 'disconnected' as const,
+    disconnect: () => Promise.resolve(),
+  };
+  return manager;
+}
 
 async function getHealth(overrides: Parameters<typeof createHealthHandlers>[0] = {}) {
   const handlers = createHealthHandlers(overrides);
@@ -56,7 +90,10 @@ describe('GET /api/v1/health', () => {
     const env = createTestEnv({
       MONGODB_URI: 'mongodb+srv://secretuser:secretpass@cluster.example.mongodb.net/gymmy',
     });
-    const res = await getHealth({ env });
+    const res = await getHealth({
+      env,
+      dbManager: managerOf({ beforeConnect: { status: 'disconnected', configured: true } }),
+    });
     const serialized = JSON.stringify(res.body);
 
     expect(res.status).toBe(503);
@@ -114,5 +151,45 @@ describe('GET /api/v1/health', () => {
       database: { status: 'degraded', configured: true },
     });
     expect(JSON.stringify(failed.body)).not.toContain('internal mongo failure');
+  });
+
+  it('establishes the connection before reporting, so a cold instance is not called disconnected', async () => {
+    const env = createTestEnv({
+      MONGODB_URI: 'mongodb+srv://user:pass@cluster.example.mongodb.net/gymmy',
+    });
+    const manager = managerOf({
+      // What a serverless instance that has only ever served health checks reports.
+      beforeConnect: { status: 'disconnected', configured: true },
+      afterConnect: { status: 'connected', configured: true },
+    });
+
+    const res = await getHealth({ env, dbManager: manager });
+
+    expect(manager.connectCalls).toBe(1);
+    expect(res.status).toBe(200);
+    expect(expectSuccessEnvelope<HealthData>(res).data).toMatchObject({
+      status: 'ok',
+      database: { status: 'connected', configured: true },
+    });
+  });
+
+  it('reports an unreachable database as a 503 health report instead of throwing', async () => {
+    const env = createTestEnv({
+      MONGODB_URI: 'mongodb+srv://user:pass@cluster.example.mongodb.net/gymmy',
+    });
+    const manager = managerOf({
+      beforeConnect: { status: 'degraded', configured: true },
+      connectError: new Error('getaddrinfo ENOTFOUND cluster.example.mongodb.net'),
+    });
+
+    const res = await getHealth({ env, dbManager: manager });
+
+    expect(manager.connectCalls).toBe(1);
+    expect(res.status).toBe(503);
+    expect(expectSuccessEnvelope<HealthData>(res).data).toMatchObject({
+      status: 'degraded',
+      database: { status: 'degraded', configured: true },
+    });
+    expect(JSON.stringify(res.body)).not.toContain('ENOTFOUND');
   });
 });

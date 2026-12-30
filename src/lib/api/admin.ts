@@ -1,5 +1,9 @@
 import { apiRequest, setCsrfMemoryToken } from './client';
 import type {
+  TestDataDeletionPreviewDto,
+  TestDataDeletionResultDto,
+  TestDataSummaryDto,
+  TestUserDto,
   ExportKind,
   PlatformAnalyticsDto,
   TestDataScope,
@@ -1080,4 +1084,54 @@ export async function downloadAdminExportApi(
     rowCount: rowCountHeader === null ? null : Number(rowCountHeader),
     blob: await res.blob(),
   };
+}
+
+// --- Phase 6: synthetic test-data management ----------------------------
+
+export async function getTestDataSummaryApi(
+  signal?: AbortSignal,
+): Promise<{ summary: TestDataSummaryDto }> {
+  return apiRequest<{ summary: TestDataSummaryDto }>('/api/v1/admin/test-data', {
+    method: 'GET',
+    signal,
+  });
+}
+
+export async function listTestUsersApi(
+  params: { search?: string; page?: number; limit?: number } = {},
+  signal?: AbortSignal,
+): Promise<{ users: TestUserDto[]; pagination: PaginationMeta }> {
+  const search = new URLSearchParams();
+  if (params.search) search.set('search', params.search);
+  if (params.page !== undefined) search.set('page', String(params.page));
+  if (params.limit !== undefined) search.set('limit', String(params.limit));
+  const query = search.toString();
+  return apiRequest<{ users: TestUserDto[]; pagination: PaginationMeta }>(
+    `/api/v1/admin/test-data/users${query ? `?${query}` : ''}`,
+    { method: 'GET', signal },
+  );
+}
+
+export async function previewTestDataDeletionApi(
+  input: { userIds?: string[]; all?: true },
+  signal?: AbortSignal,
+): Promise<{ preview: TestDataDeletionPreviewDto }> {
+  return apiRequest<{ preview: TestDataDeletionPreviewDto }>('/api/v1/admin/test-data/preview', {
+    method: 'POST',
+    body: input,
+    signal,
+  });
+}
+
+export async function deleteTestDataApi(
+  input: { userIds?: string[]; all?: true },
+  signal?: AbortSignal,
+): Promise<{ result: TestDataDeletionResultDto }> {
+  return apiRequest<{ result: TestDataDeletionResultDto }>('/api/v1/admin/test-data/delete', {
+    method: 'POST',
+    // The confirmation phrase is required by the server; the UI collects it
+    // from an explicit dialog rather than sending it implicitly.
+    body: { ...input, confirm: 'DELETE TEST DATA' },
+    signal,
+  });
 }

@@ -627,6 +627,8 @@ export interface AdminMemberListItemDto {
   name: string;
   email: string;
   registeredAt: string;
+  /** True for a record written by the development seed. Server-controlled. */
+  isTestData: boolean;
   emailVerified: boolean;
   accountStatus: AccountStatus;
   lastActivityAt: string | null;

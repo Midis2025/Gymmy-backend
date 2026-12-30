@@ -206,7 +206,11 @@ describe('Phase 6.4 — platform analytics and secure exports', () => {
     it('computes gross, refunded and net from payment and refund records', async () => {
       const paymentId = await seedPayment(memberId, { amountPaise: 100_000 });
       await seedPayment(memberId, { amountPaise: 50_000, status: 'failed', capturedAt: null });
-      await seedPayment(secondMemberId, { amountPaise: 20_000, status: 'created', capturedAt: null });
+      await seedPayment(secondMemberId, {
+        amountPaise: 20_000,
+        status: 'created',
+        capturedAt: null,
+      });
 
       await RefundRequestModel.create({
         paymentId,
@@ -336,7 +340,7 @@ describe('Phase 6.4 — platform analytics and secure exports', () => {
         category: 'Strength',
         performedAt: new Date(Date.now() - 2 * 86_400_000),
         durationMinutes: 45,
-        totalVolumeKg: 1200,
+        exercises: [{ name: 'Squat', sets: [{ reps: 20, weightKg: 60 }] }],
       });
       await WorkoutLogModel.create({
         userId: memberId,
@@ -344,7 +348,7 @@ describe('Phase 6.4 — platform analytics and secure exports', () => {
         category: 'Strength',
         performedAt: new Date(Date.now() - 1 * 86_400_000),
         durationMinutes: 30,
-        totalVolumeKg: 800,
+        exercises: [{ name: 'Deadlift', sets: [{ reps: 20, weightKg: 40 }] }],
       });
 
       const res = await authed(agent, 'get', '/api/v1/admin/analytics', superAdmin);
@@ -459,8 +463,10 @@ describe('Phase 6.4 — platform analytics and secure exports', () => {
         );
         expect(res.headers['x-content-type-options']).toBe('nosniff');
         expect(res.headers['cache-control']).toBe('private, no-store');
-        // A UTF-8 BOM then a quoted header row.
-        expect(res.text.startsWith('\uFEFF"')).toBe(true);
+        // The first field of the header row. The file's UTF-8 BOM is not
+        // visible here: Response.text() strips it while decoding, per the
+        // fetch standard. buildCsv is unit-tested for it separately.
+        expect(res.text.startsWith('"')).toBe(true);
       }
     });
 
@@ -480,6 +486,16 @@ describe('Phase 6.4 — platform analytics and secure exports', () => {
       }
     });
 
+    it('writes a UTF-8 BOM so Excel reads non-ASCII names correctly', async () => {
+      const { buildCsv } = await import('@/lib/utils/csv');
+      const csv = buildCsv(
+        [{ header: 'name', value: (r: { name: string }) => r.name }],
+        [{ name: 'Zoë Åkerlund' }],
+      );
+      expect(csv.startsWith('\uFEFF"name"')).toBe(true);
+      expect(csv.endsWith('\r\n')).toBe(true);
+    });
+
     it('also neutralises +, - and @ openers', () => {
       expect(escapeCsvField('+1-555-0100')).toBe('"\'+1-555-0100"');
       expect(escapeCsvField('-99')).toBe('"\'-99"');
@@ -489,9 +505,9 @@ describe('Phase 6.4 — platform analytics and secure exports', () => {
     });
 
     it('writes no authentication data into a member export', async () => {
-      const user = await UserModel.findOne({ email: 'member@gymmy.test' }).lean<{
-        passwordHash: string;
-      }>();
+      const user = await UserModel.findOne({ email: 'member@gymmy.test' })
+        .select('+passwordHash')
+        .lean<{ passwordHash: string }>();
       expect(user?.passwordHash).toBeTruthy();
 
       const res = await authed(agent, 'get', '/api/v1/admin/exports/members', superAdmin);

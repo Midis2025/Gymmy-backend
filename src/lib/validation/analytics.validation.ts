@@ -113,3 +113,20 @@ export type ExportPaymentsQuery = z.infer<typeof exportPaymentsQuerySchema>;
 export type ExportRefundsQuery = z.infer<typeof exportRefundsQuerySchema>;
 export type ExportEnrollmentsQuery = z.infer<typeof exportEnrollmentsQuerySchema>;
 export type ExportEnquiriesQuery = z.infer<typeof exportEnquiriesQuerySchema>;
+
+// --- Phase 6.5: background jobs -----------------------------------------
+
+/**
+ * Manual job invocation.
+ *
+ * `batchLimit` is a request, not an instruction: the runner clamps it. The job
+ * name itself comes from the path, not the body, so a body cannot redirect a
+ * run to a different job than the one the URL names.
+ */
+export const runJobSchema = z
+  .object({
+    batchLimit: z.number().int().min(1).max(5_000).optional(),
+  })
+  .strict();
+
+export type RunJobInput = z.infer<typeof runJobSchema>;

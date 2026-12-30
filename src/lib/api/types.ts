@@ -200,6 +200,7 @@ export interface AdminMemberListItemDto {
   name: string;
   email: string;
   registeredAt: string;
+  isTestData: boolean;
   emailVerified: boolean;
   accountStatus: AccountStatus;
   lastActivityAt: string | null;
@@ -723,9 +724,46 @@ export interface PlatformAnalyticsDto {
 }
 
 export type ExportKind =
-  | 'members'
-  | 'subscriptions'
-  | 'payments'
-  | 'refunds'
-  | 'enrollments'
-  | 'enquiries';
+  'members' | 'subscriptions' | 'payments' | 'refunds' | 'enrollments' | 'enquiries';
+
+// --- Phase 6: synthetic test-data management ----------------------------
+
+export interface TestDataSummaryDto {
+  totalTestUsers: number;
+  totalTestRecords: number;
+  recordsByCollection: Record<string, number>;
+  batches: { batchId: string | null; users: number; earliestCreatedAt: string | null }[];
+  categories: { category: string | null; records: number }[];
+  hasUnbatchedRecords: boolean;
+}
+
+export interface TestUserDto {
+  id: string;
+  name: string;
+  email: string;
+  accountStatus: string;
+  emailVerified: boolean;
+  fitnessLevel: string;
+  preferredEnvironment: string;
+  createdAt: string;
+  testDataBatchId: string | null;
+  testDataSeedSource: string | null;
+  testDataCategory: string | null;
+  isTestData: true;
+  relatedRecords: Record<string, number>;
+}
+
+export interface TestDataDeletionPreviewDto {
+  userIds: string[];
+  userCount: number;
+  recordsByCollection: Record<string, number>;
+  totalRecords: number;
+  refusals: { reason: string; count: number; userIds: string[] }[];
+  transactional: boolean;
+}
+
+export interface TestDataDeletionResultDto extends TestDataDeletionPreviewDto {
+  deletedUserCount: number;
+  deletedRecordCount: number;
+  completed: boolean;
+}

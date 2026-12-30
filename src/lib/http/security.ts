@@ -19,11 +19,30 @@ export function resolveRequestId(req: NextRequest | Request): string {
   return randomUUID();
 }
 
+/**
+ * Resolves the client address used for rate-limit partitioning and audit records.
+ *
+ * `X-Forwarded-For` is a client-writable request header. A caller may send its
+ * own chain, and an edge that appends (rather than replaces) leaves that forged
+ * value at the FRONT of the list. Reading the first entry therefore lets a
+ * caller choose its own rate-limit bucket and its own audit-log IP by rotating a
+ * header — see Phase 6.6 finding SEC-6601.
+ *
+ * The right-most entry is the hop our own edge observed, which is the only part
+ * of the chain a caller cannot forge: with a platform that replaces the header
+ * (one entry) and with one that appends (forged entries first), the last entry
+ * is the real peer in both cases. Deployments behind more than one trusted
+ * reverse proxy must revisit this selection.
+ */
 export function extractClientIp(req: NextRequest | Request): string | null {
   const forwarded = req.headers.get('x-forwarded-for');
   if (forwarded) {
-    const first = forwarded.split(',')[0]?.trim();
-    if (first) return first.slice(0, 64);
+    const hops = forwarded
+      .split(',')
+      .map((hop) => hop.trim())
+      .filter((hop) => hop.length > 0);
+    const closest = hops[hops.length - 1];
+    if (closest) return closest.slice(0, 64);
   }
   const realIp = req.headers.get('x-real-ip')?.trim();
   if (realIp) return realIp.slice(0, 64);

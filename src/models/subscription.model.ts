@@ -51,6 +51,8 @@ export interface ISubscription extends ITestDataMarker {
   expiredAt: Date | null;
   razorpaySubscriptionId: string | null;
   latestPaymentId: Types.ObjectId | null;
+  /** Set only when a renewal reminder was actually accepted for delivery. */
+  renewalReminderSentAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -84,6 +86,7 @@ const subscriptionSchema = new Schema<ISubscription, SubscriptionModelType>(
     cancellationReason: { type: String, default: null, trim: true, maxlength: 300 },
     expiredAt: { type: Date, default: null },
     razorpaySubscriptionId: { type: String, default: null, trim: true, maxlength: 128 },
+    renewalReminderSentAt: { type: Date, default: null },
     latestPaymentId: { type: Schema.Types.ObjectId, ref: 'Payment', default: null },
   },
   { collection: 'subscriptions', timestamps: true, strict: 'throw' },
@@ -109,6 +112,16 @@ subscriptionSchema.index(
 );
 subscriptionSchema.index({ userId: 1, createdAt: -1 });
 subscriptionSchema.index({ status: 1, currentPeriodEnd: 1 });
+
+// The renewal-reminder job reads only subscriptions it has not yet reminded, so
+// a run that repeats costs one index seek rather than a collection scan.
+subscriptionSchema.index(
+  { currentPeriodEnd: 1 },
+  {
+    name: 'pending_renewal_reminders',
+    partialFilterExpression: { renewalReminderSentAt: null, status: 'active' },
+  },
+);
 subscriptionSchema.index(
   { razorpaySubscriptionId: 1 },
   {
