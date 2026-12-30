@@ -1,0 +1,8 @@
+import { createEnquiryHandlers } from '@/lib/api-handlers/enquiry.handlers';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+const handlers = createEnquiryHandlers();
+export const GET = handlers.listEnquiries;
+export const OPTIONS = handlers.OPTIONS;

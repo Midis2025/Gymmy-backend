@@ -96,6 +96,13 @@ describe('Core model index initialization', () => {
         passwordResetTokenHash: { $type: 'string' },
       });
 
+      const pendingEmailIdx = users.find((i) => i.name === 'unique_pending_email_token_hash');
+      expect(pendingEmailIdx).toBeDefined();
+      expect(pendingEmailIdx?.unique).toBe(true);
+      expect(pendingEmailIdx?.partialFilterExpression).toEqual({
+        pendingEmailTokenHash: { $type: 'string' },
+      });
+
       // TTL indexes bound unbounded growth; without them recovery records and
       // rate-limit buckets would persist forever.
       for (const collection of ['sessions', 'refresh_recoveries', 'rate_limits']) {
@@ -116,6 +123,24 @@ describe('Core model index initialization', () => {
 
       const invitations = await indexesOf('admin_invitations');
       expect(invitations.some((i) => i.key.tokenHash === 1 && i.unique === true)).toBe(true);
+
+      const programs = await indexesOf('programs');
+      const programSlugIdx = programs.find((i) => i.name === 'unique_program_slug');
+      expect(programSlugIdx).toBeDefined();
+      expect(programSlugIdx?.unique).toBe(true);
+
+      const guides = await indexesOf('nutrition_guides');
+      const guideSlugIdx = guides.find((i) => i.name === 'unique_nutrition_guide_slug');
+      expect(guideSlugIdx).toBeDefined();
+      expect(guideSlugIdx?.unique).toBe(true);
+
+      const enrollments = await indexesOf('program_enrollments');
+      const activeEnrollIdx = enrollments.find(
+        (i) => i.name === 'unique_active_program_enrollment',
+      );
+      expect(activeEnrollIdx).toBeDefined();
+      expect(activeEnrollIdx?.unique).toBe(true);
+      expect(activeEnrollIdx?.partialFilterExpression).toEqual({ status: 'active' });
 
       expect((await indexesOf('audit_logs')).length).toBeGreaterThan(1);
     });

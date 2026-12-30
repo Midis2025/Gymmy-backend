@@ -1,14 +1,9 @@
-import { createUnimplementedRouteHandlers } from '@/lib/api-handlers/stubs.handlers';
+import { createBillingAdminHandlers } from '@/lib/api-handlers/billing-admin.handlers';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-const handlers = createUnimplementedRouteHandlers({
-  groupName: 'Admin business domain management',
-  scheduledStage: 'Phase 2',
-  requireAuth: true,
-  allowedRoles: ['admin', 'super_admin'],
-});
-export const GET = handlers.GET;
-export const POST = handlers.POST;
+const handlers = createBillingAdminHandlers();
+export const GET = handlers.listPlans;
+export const POST = handlers.createPlan;
 export const OPTIONS = handlers.OPTIONS;

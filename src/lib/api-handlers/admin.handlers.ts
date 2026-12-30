@@ -3,6 +3,7 @@ import type { AppEnv } from '@/lib/config/env';
 import { nextSuccess } from '@/lib/http/apiResponse';
 import { createApiHandler, createOptionsHandler } from '@/lib/http/handler';
 import { AppError } from '@/lib/utils/AppError';
+import { parseSearchParamsStrict } from '@/lib/utils/query';
 import {
   createAdminUserSchema,
   listAdminAuditLogsQuerySchema,
@@ -36,14 +37,6 @@ function extractUserIdParam(params: Record<string, string>): string {
   return raw;
 }
 
-function searchParamsToObject(searchParams: URLSearchParams): Record<string, string> {
-  const obj: Record<string, string> = {};
-  for (const [key, value] of searchParams.entries()) {
-    obj[key] = value;
-  }
-  return obj;
-}
-
 export function createAdminHandlers(overrides: AdminHandlerOverrides = {}) {
   const OPTIONS = createOptionsHandler(overrides.env);
 
@@ -55,9 +48,12 @@ export function createAdminHandlers(overrides: AdminHandlerOverrides = {}) {
       envOverride: overrides.env,
       loggerOverride: overrides.logger,
     },
-    async ({ requestId, logger }) => {
+    async ({ requestId, env, logger, auth }) => {
+      if (!auth) {
+        throw new AppError(401, 'AUTHENTICATION_REQUIRED', 'Authentication is required.');
+      }
       const service = getAdminService(logger);
-      const overview = await service.getOverview();
+      const overview = await service.getOverview(auth, env);
       return nextSuccess(requestId, 200, overview);
     },
   );
@@ -70,10 +66,15 @@ export function createAdminHandlers(overrides: AdminHandlerOverrides = {}) {
       envOverride: overrides.env,
       loggerOverride: overrides.logger,
     },
-    async ({ req, requestId, logger }) => {
-      const query = listAdminUsersQuerySchema.parse(searchParamsToObject(req.nextUrl.searchParams));
+    async ({ req, requestId, logger, auth }) => {
+      if (!auth) {
+        throw new AppError(401, 'AUTHENTICATION_REQUIRED', 'Authentication is required.');
+      }
+      const query = listAdminUsersQuerySchema.parse(
+        parseSearchParamsStrict(req.nextUrl.searchParams),
+      );
       const service = getAdminService(logger);
-      const result = await service.listUsers(query);
+      const result = await service.listUsers(auth, query);
       return nextSuccess(requestId, 200, result);
     },
   );
@@ -106,9 +107,12 @@ export function createAdminHandlers(overrides: AdminHandlerOverrides = {}) {
       envOverride: overrides.env,
       loggerOverride: overrides.logger,
     },
-    async ({ requestId, logger, params }) => {
+    async ({ requestId, logger, auth, params }) => {
+      if (!auth) {
+        throw new AppError(401, 'AUTHENTICATION_REQUIRED', 'Authentication is required.');
+      }
       const service = getAdminService(logger);
-      const user = await service.getUserById(extractUserIdParam(params));
+      const user = await service.getUserById(auth, extractUserIdParam(params));
       return nextSuccess(requestId, 200, { user });
     },
   );
@@ -180,12 +184,15 @@ export function createAdminHandlers(overrides: AdminHandlerOverrides = {}) {
       envOverride: overrides.env,
       loggerOverride: overrides.logger,
     },
-    async ({ req, requestId, logger }) => {
+    async ({ req, requestId, logger, auth }) => {
+      if (!auth) {
+        throw new AppError(401, 'AUTHENTICATION_REQUIRED', 'Authentication is required.');
+      }
       const query = listAdminAuditLogsQuerySchema.parse(
-        searchParamsToObject(req.nextUrl.searchParams),
+        parseSearchParamsStrict(req.nextUrl.searchParams),
       );
       const service = getAdminService(logger);
-      const result = await service.listAuditLogs(query);
+      const result = await service.listAuditLogs(auth, query);
       return nextSuccess(requestId, 200, result);
     },
   );

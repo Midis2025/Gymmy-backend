@@ -36,7 +36,7 @@ import type { ISession } from '@/models/session.model';
 import { UserModel, normalizeEmail, type IUser } from '@/models/user.model';
 import { RefreshRecoveryRepository } from '@/repositories/refresh-recovery.repository';
 import { SessionRepository } from '@/repositories/session.repository';
-import type { EmailDeliveryResult, UserPublicDto } from '@/types/api';
+import type { EmailDeliveryResult, SessionItemDto, UserPublicDto } from '@/types/api';
 import { AuditLogService } from './audit-log.service';
 import { EmailService } from './email.service';
 
@@ -67,12 +67,15 @@ export interface IssuedAuthTokens {
 export interface AuthSessionResult {
   user: UserPublicDto;
   tokens: IssuedAuthTokens;
+  restrictedSession?: boolean;
   recovered?: boolean;
 }
 
 export interface RegisterResult {
   user: UserPublicDto;
   verificationRequired: true;
+  restrictedSession: true;
+  tokens: IssuedAuthTokens;
   emailDelivery?: Pick<EmailDeliveryResult, 'channel' | 'configured' | 'accepted' | 'sent'>;
 }
 
@@ -288,9 +291,18 @@ export class AuthService {
 
     await this.verificationHook.onUserRegistered(userDto);
 
+    const sessionResult = await this.issueSessionForUser(
+      createdUser.toObject(),
+      ctx,
+      true,
+      'AUTH_REGISTER_SESSION_ISSUED',
+    );
+
     return {
-      user: userDto,
+      user: sessionResult.user,
       verificationRequired: true,
+      restrictedSession: true,
+      tokens: sessionResult.tokens,
       emailDelivery: {
         channel: delivery.channel,
         configured: delivery.configured,
@@ -308,7 +320,7 @@ export class AuthService {
       {
         emailVerificationTokenHash: tokenHash,
         emailVerificationExpiresAt: { $gt: now },
-        accountStatus: { $ne: 'suspended' },
+        accountStatus: { $nin: ['suspended', 'deleted'] },
       },
       {
         $set: {
@@ -515,7 +527,7 @@ export class AuthService {
       .select('_id name email accountStatus passwordResetSentAt')
       .lean();
 
-    if (user && user.accountStatus !== 'suspended') {
+    if (user && user.accountStatus !== 'suspended' && user.accountStatus !== 'deleted') {
       const now = new Date();
       const cooldownMs = this.env.PASSWORD_RESET_COOLDOWN_MS ?? 60_000;
       const cooldownCutoff = new Date(now.getTime() - cooldownMs);
@@ -529,7 +541,7 @@ export class AuthService {
       const previousDoc = await UserModel.findOneAndUpdate(
         {
           _id: user._id,
-          accountStatus: { $ne: 'suspended' },
+          accountStatus: { $nin: ['suspended', 'deleted'] },
           $or: [
             { passwordResetSentAt: null },
             { passwordResetSentAt: { $exists: false } },
@@ -623,7 +635,7 @@ export class AuthService {
       {
         passwordResetTokenHash: tokenHash,
         passwordResetExpiresAt: { $gt: now },
-        accountStatus: { $ne: 'suspended' },
+        accountStatus: { $nin: ['suspended', 'deleted'] },
       },
       {
         $set: {
@@ -756,7 +768,21 @@ export class AuthService {
       );
     }
 
-    if (user.accountStatus === 'pending_verification' || !user.emailVerified) {
+    if (user.accountStatus === 'deleted') {
+      await this.auditService.record({
+        actorUserId: user._id,
+        action: 'AUTH_LOGIN_BLOCKED',
+        targetType: 'User',
+        targetId: user._id.toString(),
+        metadata: { reason: 'account_deleted' },
+        ipAddress: ctx.ipAddress,
+        userAgent: ctx.userAgent,
+      });
+      throw new AppError(401, 'INVALID_CREDENTIALS', 'Invalid email or password.');
+    }
+
+    const isPending = user.accountStatus === 'pending_verification' || !user.emailVerified;
+    if (isPending && user.role !== 'member') {
       await this.auditService.record({
         actorUserId: user._id,
         action: 'AUTH_LOGIN_BLOCKED',
@@ -773,7 +799,17 @@ export class AuthService {
       );
     }
 
-    return this.issueSessionForUser(user.toObject(), ctx, input.rememberMe, 'AUTH_LOGIN_SUCCESS');
+    const sessionResult = await this.issueSessionForUser(
+      user.toObject(),
+      ctx,
+      input.rememberMe,
+      isPending ? 'AUTH_LOGIN_RESTRICTED_SUCCESS' : 'AUTH_LOGIN_SUCCESS',
+    );
+
+    return {
+      ...sessionResult,
+      restrictedSession: isPending,
+    };
   }
 
   async refresh(
@@ -904,7 +940,15 @@ export class AuthService {
       throw new AppError(403, 'ACCOUNT_SUSPENDED', 'Your account has been suspended.');
     }
 
-    if (user.accountStatus !== 'active') {
+    if (user.accountStatus === 'deleted') {
+      await this.sessionRepo.revokeFamily(claimedSession.familyId, now);
+      await this.recoveryRepo.deleteByFamilyId(claimedSession.familyId);
+      throw new AppError(401, 'INVALID_REFRESH_TOKEN', 'Account is no longer active.');
+    }
+
+    const isRestrictedMember =
+      user.role === 'member' && user.accountStatus === 'pending_verification';
+    if (user.accountStatus !== 'active' && !isRestrictedMember) {
       await this.sessionRepo.revokeFamily(claimedSession.familyId, now);
       await this.recoveryRepo.deleteByFamilyId(claimedSession.familyId);
       throw new AppError(403, 'ACCOUNT_INACTIVE', 'Account is not active.');
@@ -1315,7 +1359,15 @@ export class AuthService {
       throw new AppError(403, 'ACCOUNT_SUSPENDED', 'Your account has been suspended.');
     }
 
-    if (user.accountStatus !== 'active') {
+    if (user.accountStatus === 'deleted') {
+      await this.sessionRepo.revokeFamily(sourceSession.familyId, now);
+      await this.recoveryRepo.deleteByFamilyId(sourceSession.familyId);
+      throw new AppError(401, 'INVALID_REFRESH_TOKEN', 'Account is no longer active.');
+    }
+
+    const isRestrictedMember =
+      user.role === 'member' && user.accountStatus === 'pending_verification';
+    if (user.accountStatus !== 'active' && !isRestrictedMember) {
       await this.sessionRepo.revokeFamily(sourceSession.familyId, now);
       await this.recoveryRepo.deleteByFamilyId(sourceSession.familyId);
       throw new AppError(403, 'ACCOUNT_INACTIVE', 'Account is not active.');
@@ -1578,4 +1630,98 @@ export class AuthService {
       },
     };
   }
+
+  async listSessions(userId: string, currentSessionId: string): Promise<SessionItemDto[]> {
+    const now = new Date();
+    const sessions = await this.sessionRepo.listActiveByUserId(userId, now);
+    return sessions.map((session) => ({
+      id: session._id.toString(),
+      isCurrent: session._id.toString() === currentSessionId,
+      deviceLabel: deriveDeviceLabel(session.userAgent),
+      ipAddressMasked: maskIpAddress(session.ipAddress),
+      userAgent: session.userAgent,
+      createdAt: session.createdAt.toISOString(),
+      lastActivityAt: session.updatedAt.toISOString(),
+      expiresAt: session.expiresAt.toISOString(),
+    }));
+  }
+
+  async revokeSession(
+    userId: string,
+    sessionId: string,
+    ctx: RequestMetaContext,
+  ): Promise<{ revoked: true; sessionId: string; wasAlreadyRevoked: boolean }> {
+    if (!Types.ObjectId.isValid(sessionId)) {
+      throw new AppError(400, 'INVALID_SESSION_ID', 'Invalid session identifier.');
+    }
+
+    const now = new Date();
+    const outcome = await this.sessionRepo.revokeByIdForUser(sessionId, userId, now);
+    if (outcome.state === 'not_found') {
+      throw new AppError(404, 'SESSION_NOT_FOUND', 'Active session not found.');
+    }
+
+    if (outcome.state === 'revoked') {
+      await this.auditService.record({
+        actorUserId: userId,
+        action: 'AUTH_SESSION_REVOKED',
+        targetType: 'Session',
+        targetId: sessionId,
+        metadata: { individualRevocation: true },
+        ipAddress: ctx.ipAddress,
+        userAgent: ctx.userAgent,
+      });
+    }
+
+    return {
+      revoked: true,
+      sessionId,
+      wasAlreadyRevoked: outcome.state === 'already_revoked_or_expired',
+    };
+  }
+}
+
+function maskIpAddress(ip: string | null): string | null {
+  if (!ip) return null;
+  const trimmed = ip.trim();
+  if (!trimmed) return null;
+  if (trimmed.includes('.')) {
+    const parts = trimmed.split('.');
+    if (parts.length === 4) {
+      return `${parts[0]}.${parts[1]}.${parts[2]}.*`;
+    }
+  }
+  if (trimmed.includes(':')) {
+    const segments = trimmed.split(':').filter(Boolean);
+    return `${segments.slice(0, 3).join(':')}::*`;
+  }
+  return '*';
+}
+
+function deriveDeviceLabel(userAgent: string | null): string {
+  if (!userAgent) return 'Unknown device';
+  const ua = userAgent.toLowerCase();
+  const os = ua.includes('windows')
+    ? 'Windows'
+    : ua.includes('mac os') || ua.includes('macintosh')
+      ? 'macOS'
+      : ua.includes('iphone') || ua.includes('ipad') || ua.includes('ios')
+        ? 'iOS'
+        : ua.includes('android')
+          ? 'Android'
+          : ua.includes('linux')
+            ? 'Linux'
+            : 'Device';
+  const client = ua.includes('edg/')
+    ? 'Edge'
+    : ua.includes('chrome/')
+      ? 'Chrome'
+      : ua.includes('firefox/')
+        ? 'Firefox'
+        : ua.includes('safari/')
+          ? 'Safari'
+          : ua.includes('expo') || ua.includes('reactnative')
+            ? 'Mobile App'
+            : 'Browser';
+  return `${client} on ${os}`;
 }

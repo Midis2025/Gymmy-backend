@@ -35,6 +35,21 @@ export function validateAndBuildCorsHeaders(
 
 export function applyCorsHeaders(res: NextResponse, corsHeaders: Headers): NextResponse {
   corsHeaders.forEach((value, key) => {
+    if (key.toLowerCase() === 'vary') {
+      const existing = res.headers.get('vary');
+      if (existing) {
+        const merged = Array.from(
+          new Set(
+            `${existing}, ${value}`
+              .split(',')
+              .map((part) => part.trim())
+              .filter(Boolean),
+          ),
+        ).join(', ');
+        res.headers.set('Vary', merged);
+        return;
+      }
+    }
     res.headers.set(key, value);
   });
   return res;

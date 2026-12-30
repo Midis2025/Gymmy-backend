@@ -5,13 +5,22 @@ import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import {
   Activity,
+  Apple,
+  BarChart3,
+  CreditCard,
+  Dumbbell,
   LayoutDashboard,
   Lock,
   LogOut,
   Menu,
+  MessageSquare,
+  Receipt,
+  Repeat,
   Settings,
   Shield,
   ShieldCheck,
+  TestTube2,
+  UserCog,
   Users,
   X,
 } from 'lucide-react';
@@ -19,21 +28,41 @@ import { GymmyLogo } from '@/components/layout/GymmyLogo';
 import { useToast } from '@/components/ui/ToastProvider';
 import { useAuth } from '@/lib/auth/AuthProvider';
 
+/**
+ * `superAdminOnly` hides an entry a regular admin cannot use. It is a
+ * convenience, not a control: every one of these surfaces enforces its own role
+ * requirement on the server, so hiding the link changes nothing about access.
+ */
 const PRIMARY_NAV = [
-  { href: '/admin', label: 'Overview', icon: LayoutDashboard },
-  { href: '/admin/users', label: 'Users', icon: Users },
-  { href: '/admin/administrators', label: 'Administrators', icon: Shield },
-  { href: '/admin/audit-logs', label: 'Audit Logs', icon: Activity },
-  { href: '/admin/settings', label: 'Account Settings', icon: Settings },
+  { href: '/admin', label: 'Dashboard', icon: LayoutDashboard, superAdminOnly: false },
+  { href: '/admin/members', label: 'Members', icon: UserCog, superAdminOnly: true },
+  { href: '/admin/programs', label: 'Programmes', icon: Dumbbell, superAdminOnly: false },
+  { href: '/admin/nutrition', label: 'Nutrition', icon: Apple, superAdminOnly: false },
+  { href: '/admin/billing', label: 'Billing', icon: CreditCard, superAdminOnly: true },
+  {
+    href: '/admin/subscriptions',
+    label: 'Subscriptions',
+    icon: Repeat,
+    superAdminOnly: true,
+  },
+  { href: '/admin/payments', label: 'Payments', icon: Receipt, superAdminOnly: true },
+  { href: '/admin/enquiries', label: 'Enquiries', icon: MessageSquare, superAdminOnly: false },
+  { href: '/admin/analytics', label: 'Analytics', icon: BarChart3, superAdminOnly: true },
+  { href: '/admin/users', label: 'Users', icon: Users, superAdminOnly: false },
+  { href: '/admin/administrators', label: 'Administrators', icon: Shield, superAdminOnly: false },
+  { href: '/admin/audit-logs', label: 'Audit Logs', icon: Activity, superAdminOnly: false },
+  { href: '/admin/test-data', label: 'Test Data', icon: TestTube2, superAdminOnly: true },
+  { href: '/admin/settings', label: 'Account Settings', icon: Settings, superAdminOnly: false },
 ] as const;
 
-const PHASE_2_MODULES = [
-  'Programs CMS',
-  'Nutrition Guides',
-  'Subscriptions',
-  'Payments',
-  'Pricing',
-] as const;
+/**
+ * Capabilities that genuinely do not exist yet.
+ *
+ * Listed so the gap stays visible rather than implied. Phase 6 built the
+ * billing, subscription and payment consoles, so they left this list; what
+ * remains is blocked on external decisions rather than on effort.
+ */
+const PLANNED_MODULES = ['Mobile billing', 'Outbound enquiry email'] as const;
 
 export function AdminShell({
   title,
@@ -46,7 +75,7 @@ export function AdminShell({
 }) {
   const pathname = usePathname();
   const router = useRouter();
-  const { user, logout } = useAuth();
+  const { user, runtimeContext, logout } = useAuth();
   const { pushToast } = useToast();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
@@ -80,35 +109,37 @@ export function AdminShell({
         </div>
 
         <nav aria-label="Admin navigation" className="space-y-1 p-3">
-          {PRIMARY_NAV.map((item) => {
-            const Icon = item.icon;
-            const active =
-              item.href === '/admin' ? pathname === '/admin' : pathname.startsWith(item.href);
-            return (
-              <Link
-                key={item.href}
-                href={item.href}
-                onClick={() => setMobileOpen(false)}
-                className={`flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium transition-colors ${
-                  active
-                    ? 'bg-emerald-50 text-emerald-700'
-                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                }`}
-              >
-                <Icon className="h-4 w-4 shrink-0" />
-                <span>{item.label}</span>
-              </Link>
-            );
-          })}
+          {PRIMARY_NAV.filter((item) => !item.superAdminOnly || user?.role === 'super_admin').map(
+            (item) => {
+              const Icon = item.icon;
+              const active =
+                item.href === '/admin' ? pathname === '/admin' : pathname.startsWith(item.href);
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  onClick={() => setMobileOpen(false)}
+                  className={`flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium transition-colors ${
+                    active
+                      ? 'bg-emerald-50 text-emerald-700'
+                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                  }`}
+                >
+                  <Icon className="h-4 w-4 shrink-0" />
+                  <span>{item.label}</span>
+                </Link>
+              );
+            },
+          )}
         </nav>
 
         <div className="mx-3 mt-4 rounded-xl border border-slate-200 bg-slate-50 p-3">
           <p className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-slate-500 uppercase">
             <Lock className="h-3 w-3" />
-            Phase 2 Modules
+            Planned Modules
           </p>
           <ul className="mt-2 space-y-1 text-xs text-slate-500">
-            {PHASE_2_MODULES.map((mod) => (
+            {PLANNED_MODULES.map((mod) => (
               <li key={mod} className="flex items-center justify-between">
                 <span>{mod}</span>
                 <span className="rounded bg-slate-200/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
@@ -182,8 +213,15 @@ export function AdminShell({
           </div>
 
           <div className="flex items-center gap-2 text-xs text-slate-500">
-            <span className="hidden rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 font-medium text-emerald-700 sm:inline-block">
-              Database: gymmy_dev
+            <span
+              data-testid="runtime-env-badge"
+              className="hidden rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 font-medium text-emerald-700 sm:inline-block"
+            >
+              {runtimeContext
+                ? runtimeContext.environment === 'production'
+                  ? 'Environment: production'
+                  : `Env: ${runtimeContext.environment} · DB: ${runtimeContext.databaseLabel}`
+                : 'Environment: verified'}
             </span>
           </div>
         </header>

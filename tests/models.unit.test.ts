@@ -2,36 +2,72 @@ import mongoose, { Types } from 'mongoose';
 import { describe, expect, it } from 'vitest';
 import { registeredModels } from '@/lib/config/models';
 import { AdminInvitationModel } from '@/models/admin-invitation.model';
-import { RateLimitModel } from '@/models/rate-limit.model';
+import { AdminNoteModel } from '@/models/admin-note.model';
+import { EnquiryModel } from '@/models/enquiry.model';
 import {
   AuditLogModel,
   sanitizeAuditMetadata,
   validateAuditMetadata,
 } from '@/models/audit-log.model';
+import { MembershipPlanModel } from '@/models/membership-plan.model';
+import { NutritionGuideModel } from '@/models/nutrition-guide.model';
+import { PaymentModel } from '@/models/payment.model';
+import { PaymentWebhookEventModel } from '@/models/payment-webhook-event.model';
+import { ProgramEnrollmentModel } from '@/models/program-enrollment.model';
+import { ProgramModel } from '@/models/program.model';
+import { RateLimitModel } from '@/models/rate-limit.model';
 import { RefreshRecoveryModel } from '@/models/refresh-recovery.model';
 import { SessionModel } from '@/models/session.model';
+import { SubscriptionModel } from '@/models/subscription.model';
+import { TrialConsumptionModel } from '@/models/trial-consumption.model';
 import { UserModel, normalizeEmail } from '@/models/user.model';
+import { WorkoutLogModel } from '@/models/workout-log.model';
 
 const DUMMY_PASSWORD_HASH = '$argon2id$v=19$m=65536,t=3,p=1$c29tZXNhbHR2YWx1ZQ$hashvalue123';
 const DUMMY_TOKEN_HASH = 'a'.repeat(64);
 
 describe('Database models — schema validation, normalization, serialization, and indexes', () => {
   describe('Central model registration', () => {
-    it('registers every Phase 1 core model without duplicates', () => {
+    it('registers every registered core & catalogue model without duplicates', () => {
       expect(Object.keys(registeredModels).sort()).toEqual([
         'AdminInvitation',
+        'AdminNote',
         'AuditLog',
+        'EmailDelivery',
+        'Enquiry',
+        'JobRun',
+        'MembershipPlan',
+        'NutritionGuide',
+        'Payment',
+        'PaymentWebhookEvent',
+        'Program',
+        'ProgramEnrollment',
         'RateLimit',
         'RefreshRecovery',
+        'RefundRequest',
         'Session',
+        'Subscription',
+        'TrialConsumption',
         'User',
+        'WorkoutLog',
       ]);
       expect(registeredModels.User).toBe(UserModel);
       expect(registeredModels.Session).toBe(SessionModel);
       expect(registeredModels.RefreshRecovery).toBe(RefreshRecoveryModel);
       expect(registeredModels.AuditLog).toBe(AuditLogModel);
       expect(registeredModels.AdminInvitation).toBe(AdminInvitationModel);
+      expect(registeredModels.AdminNote).toBe(AdminNoteModel);
+      expect(registeredModels.Enquiry).toBe(EnquiryModel);
       expect(registeredModels.RateLimit).toBe(RateLimitModel);
+      expect(registeredModels.Program).toBe(ProgramModel);
+      expect(registeredModels.NutritionGuide).toBe(NutritionGuideModel);
+      expect(registeredModels.ProgramEnrollment).toBe(ProgramEnrollmentModel);
+      expect(registeredModels.WorkoutLog).toBe(WorkoutLogModel);
+      expect(registeredModels.MembershipPlan).toBe(MembershipPlanModel);
+      expect(registeredModels.Subscription).toBe(SubscriptionModel);
+      expect(registeredModels.Payment).toBe(PaymentModel);
+      expect(registeredModels.PaymentWebhookEvent).toBe(PaymentWebhookEventModel);
+      expect(registeredModels.TrialConsumption).toBe(TrialConsumptionModel);
     });
 
     it('covers every Mongoose model the application actually defines', () => {
@@ -49,11 +85,25 @@ describe('Database models — schema validation, normalization, serialization, a
       expect(new Set(collections).size).toBe(collections.length);
       expect(collections.sort()).toEqual([
         'admin_invitations',
+        'admin_notes',
         'audit_logs',
+        'email_deliveries',
+        'enquiries',
+        'job_runs',
+        'membership_plans',
+        'nutrition_guides',
+        'payment_webhook_events',
+        'payments',
+        'program_enrollments',
+        'programs',
         'rate_limits',
         'refresh_recoveries',
+        'refund_requests',
         'sessions',
+        'subscriptions',
+        'trial_consumptions',
         'users',
+        'workout_logs',
       ]);
     });
   });

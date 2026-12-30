@@ -59,7 +59,7 @@ export default function AdminOverviewPage() {
     <AdminGuard>
       <AdminShell
         title="Platform Overview"
-        subtitle="Live identity, session, and administrative audit metrics from gymmy_dev"
+        subtitle="Live identity, session, and administrative audit metrics"
       >
         {error ? (
           <div

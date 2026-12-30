@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { nameSchema } from './auth.validation';
+import { actionTokenSchema, emailSchema, nameSchema } from './auth.validation';
 import { FITNESS_LEVELS, PREFERRED_ENVIRONMENTS } from '@/models/user.model';
 
 export const updateProfileSchema = z
@@ -19,4 +19,35 @@ export const updateProfileSchema = z
     { error: 'At least one permitted profile field must be provided.' },
   );
 
+export const requestEmailChangeSchema = z
+  .object({
+    newEmail: emailSchema,
+    currentPassword: z
+      .string()
+      .min(1, 'Current password is required.')
+      .max(128, 'Password exceeds maximum length.'),
+  })
+  .strict();
+
+export const verifyEmailChangeSchema = z
+  .object({
+    token: actionTokenSchema,
+  })
+  .strict();
+
+export const deleteAccountSchema = z
+  .object({
+    currentPassword: z
+      .string()
+      .min(1, 'Current password is required.')
+      .max(128, 'Password exceeds maximum length.'),
+    confirmation: z.literal('DELETE', {
+      error: 'Explicit confirmation "DELETE" is required.',
+    }),
+  })
+  .strict();
+
 export type UpdateProfileInput = z.infer<typeof updateProfileSchema>;
+export type RequestEmailChangeInput = z.infer<typeof requestEmailChangeSchema>;
+export type VerifyEmailChangeInput = z.infer<typeof verifyEmailChangeSchema>;
+export type DeleteAccountInput = z.infer<typeof deleteAccountSchema>;

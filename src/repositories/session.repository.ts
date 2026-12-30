@@ -1,4 +1,4 @@
-import { Types } from 'mongoose';
+import { Types, type ClientSession } from 'mongoose';
 import { SessionModel, type ISession } from '@/models/session.model';
 
 export interface CreateSessionInput {
@@ -236,7 +236,63 @@ export class SessionRepository {
     return result.modifiedCount;
   }
 
-  async revokeAllForUser(userId: string | Types.ObjectId, now: Date): Promise<number> {
+  async listActiveByUserId(userId: string | Types.ObjectId, now: Date): Promise<ISession[]> {
+    if (!Types.ObjectId.isValid(userId)) {
+      return [];
+    }
+    return SessionModel.find({
+      userId,
+      rotationStatus: 'active',
+      revokedAt: null,
+      expiresAt: { $gt: now },
+    })
+      .sort({ createdAt: -1 })
+      .limit(50)
+      .lean();
+  }
+
+  async revokeByIdForUser(
+    sessionId: string | Types.ObjectId,
+    userId: string | Types.ObjectId,
+    now: Date,
+  ): Promise<{ state: 'revoked' | 'already_revoked_or_expired' | 'not_found' }> {
+    if (!Types.ObjectId.isValid(sessionId) || !Types.ObjectId.isValid(userId)) {
+      return { state: 'not_found' };
+    }
+    const updated = await SessionModel.findOneAndUpdate(
+      {
+        _id: sessionId,
+        userId,
+        rotationStatus: 'active',
+        revokedAt: null,
+        expiresAt: { $gt: now },
+      },
+      {
+        $set: {
+          rotationStatus: 'revoked',
+          revokedAt: now,
+          rotationLeaseExpiresAt: null,
+        },
+      },
+      { returnDocument: 'after' },
+    ).lean();
+
+    if (updated) {
+      return { state: 'revoked' };
+    }
+
+    const existing = await SessionModel.findOne({ _id: sessionId, userId }).select('_id').lean();
+    if (!existing) {
+      return { state: 'not_found' };
+    }
+    return { state: 'already_revoked_or_expired' };
+  }
+
+  async revokeAllForUser(
+    userId: string | Types.ObjectId,
+    now: Date,
+    session?: ClientSession,
+  ): Promise<number> {
     const result = await SessionModel.updateMany(
       {
         userId,
@@ -249,6 +305,7 @@ export class SessionRepository {
           rotationLeaseExpiresAt: null,
         },
       },
+      session ? { session } : undefined,
     );
     return result.modifiedCount;
   }

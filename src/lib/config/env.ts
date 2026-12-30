@@ -271,6 +271,33 @@ const envSchema = z
       (val) => val === undefined || val.length >= 10,
       { error: 'RESEND_API_KEY looks invalid' },
     ),
+    // --- Phase 5.6: Razorpay billing ------------------------------------
+    // All three are optional so a deployment without billing configured still
+    // boots; the billing service refuses to operate rather than guessing.
+    RAZORPAY_KEY_ID: optionalTrimmedString(128).refine(
+      (val) => val === undefined || /^rzp_(test|live)_[A-Za-z0-9]{8,}$/.test(val),
+      { error: 'RAZORPAY_KEY_ID must look like rzp_test_xxx or rzp_live_xxx' },
+    ),
+    RAZORPAY_KEY_SECRET: optionalTrimmedString(256).refine(
+      (val) => val === undefined || val.length >= 16,
+      { error: 'RAZORPAY_KEY_SECRET looks invalid' },
+    ),
+    RAZORPAY_WEBHOOK_SECRET: optionalTrimmedString(256).refine(
+      (val) => val === undefined || val.length >= 16,
+      { error: 'RAZORPAY_WEBHOOK_SECRET looks invalid' },
+    ),
+    RAZORPAY_API_BASE_URL: z
+      .string()
+      .trim()
+      .url()
+      .default('https://api.razorpay.com')
+      .refine((val) => val.startsWith('https://'), {
+        error: 'RAZORPAY_API_BASE_URL must use https',
+      }),
+    RAZORPAY_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(1000).max(30_000).default(10_000),
+    MEMBERSHIP_TRIAL_DAYS: z.coerce.number().int().min(1).max(90).default(7),
+    WEBHOOK_BODY_LIMIT: z.coerce.number().int().min(1024).max(1_048_576).default(131_072),
+
     EMAIL_FROM: optionalTrimmedString(320).refine(
       (val) =>
         val === undefined ||
@@ -322,6 +349,42 @@ const envSchema = z
         code: 'custom',
         path: ['COOKIE_SECURE'],
         message: 'COOKIE_SECURE must be true when COOKIE_SAME_SITE is "none"',
+      });
+    }
+    // Billing credentials are all-or-nothing: a half-configured provider would
+    // let order creation succeed while webhooks silently fail signature checks,
+    // leaving payments captured at Razorpay but never recognised here.
+    const razorpayFields = [
+      data.RAZORPAY_KEY_ID,
+      data.RAZORPAY_KEY_SECRET,
+      data.RAZORPAY_WEBHOOK_SECRET,
+    ];
+    const razorpayConfiguredCount = razorpayFields.filter((v) => v !== undefined).length;
+    if (razorpayConfiguredCount > 0 && razorpayConfiguredCount < razorpayFields.length) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['RAZORPAY_KEY_ID'],
+        message:
+          'RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET and RAZORPAY_WEBHOOK_SECRET must be set together',
+      });
+    }
+    if (
+      data.RAZORPAY_KEY_SECRET !== undefined &&
+      (data.RAZORPAY_KEY_SECRET === data.JWT_ACCESS_SECRET ||
+        data.RAZORPAY_KEY_SECRET === data.REFRESH_TOKEN_SECRET ||
+        data.RAZORPAY_KEY_SECRET === data.RAZORPAY_WEBHOOK_SECRET)
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['RAZORPAY_KEY_SECRET'],
+        message: 'RAZORPAY_KEY_SECRET must be distinct from every other configured secret',
+      });
+    }
+    if (data.NODE_ENV !== 'production' && data.RAZORPAY_KEY_ID?.startsWith('rzp_live_')) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['RAZORPAY_KEY_ID'],
+        message: 'A live Razorpay key must not be used outside production',
       });
     }
     if (data.NODE_ENV === 'production' && !data.COOKIE_SECURE) {

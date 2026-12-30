@@ -1,4 +1,4 @@
-import type { Types } from 'mongoose';
+import type { ClientSession, Types } from 'mongoose';
 import { RefreshRecoveryModel, type IRefreshRecovery } from '@/models/refresh-recovery.model';
 
 export interface CreateRefreshRecoveryInput {
@@ -72,8 +72,11 @@ export class RefreshRecoveryRepository {
     return result.deletedCount;
   }
 
-  async deleteByUserId(userId: string | Types.ObjectId): Promise<number> {
-    const result = await RefreshRecoveryModel.deleteMany({ userId });
+  async deleteByUserId(userId: string | Types.ObjectId, session?: ClientSession): Promise<number> {
+    const result = await RefreshRecoveryModel.deleteMany(
+      { userId },
+      session ? { session } : undefined,
+    );
     return result.deletedCount;
   }
 }

@@ -1,9 +1,23 @@
 import { AdminInvitationModel } from '@/models/admin-invitation.model';
+import { AdminNoteModel } from '@/models/admin-note.model';
 import { AuditLogModel } from '@/models/audit-log.model';
+import { EmailDeliveryModel } from '@/models/email-delivery.model';
+import { EnquiryModel } from '@/models/enquiry.model';
+import { JobRunModel } from '@/models/job-run.model';
+import { MembershipPlanModel } from '@/models/membership-plan.model';
+import { NutritionGuideModel } from '@/models/nutrition-guide.model';
+import { PaymentModel } from '@/models/payment.model';
+import { PaymentWebhookEventModel } from '@/models/payment-webhook-event.model';
+import { ProgramEnrollmentModel } from '@/models/program-enrollment.model';
+import { ProgramModel } from '@/models/program.model';
 import { RateLimitModel } from '@/models/rate-limit.model';
 import { RefreshRecoveryModel } from '@/models/refresh-recovery.model';
+import { RefundRequestModel } from '@/models/refund-request.model';
 import { SessionModel } from '@/models/session.model';
+import { SubscriptionModel } from '@/models/subscription.model';
+import { TrialConsumptionModel } from '@/models/trial-consumption.model';
 import { UserModel } from '@/models/user.model';
+import { WorkoutLogModel } from '@/models/workout-log.model';
 
 /**
  * Every Mongoose model that belongs to the Phase 1 core schema.
@@ -19,16 +33,44 @@ export const registeredModels = {
   RefreshRecovery: RefreshRecoveryModel,
   AuditLog: AuditLogModel,
   AdminInvitation: AdminInvitationModel,
+  AdminNote: AdminNoteModel,
+  Enquiry: EnquiryModel,
+  EmailDelivery: EmailDeliveryModel,
+  JobRun: JobRunModel,
   RateLimit: RateLimitModel,
+  Program: ProgramModel,
+  NutritionGuide: NutritionGuideModel,
+  ProgramEnrollment: ProgramEnrollmentModel,
+  WorkoutLog: WorkoutLogModel,
+  MembershipPlan: MembershipPlanModel,
+  Subscription: SubscriptionModel,
+  Payment: PaymentModel,
+  PaymentWebhookEvent: PaymentWebhookEventModel,
+  TrialConsumption: TrialConsumptionModel,
+  RefundRequest: RefundRequestModel,
 } as const;
 
 export {
   AdminInvitationModel,
+  AdminNoteModel,
+  EmailDeliveryModel,
+  EnquiryModel,
+  JobRunModel,
+  RefundRequestModel,
+  MembershipPlanModel,
+  PaymentModel,
+  PaymentWebhookEventModel,
+  SubscriptionModel,
+  TrialConsumptionModel,
   AuditLogModel,
+  NutritionGuideModel,
+  ProgramEnrollmentModel,
+  ProgramModel,
   RateLimitModel,
   RefreshRecoveryModel,
   SessionModel,
   UserModel,
+  WorkoutLogModel,
 };
 
 /**

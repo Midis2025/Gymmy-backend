@@ -172,8 +172,8 @@ export default function AdminUsersPage() {
   };
 
   const canModifyRow = (row: AdminUserDto) => {
-    if (isSuperAdmin) return true;
-    return row.role === 'member';
+    void row;
+    return isSuperAdmin;
   };
 
   return (
@@ -203,7 +203,7 @@ export default function AdminUsersPage() {
               className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 focus:border-emerald-600 focus:outline-none"
             >
               <option value="">All roles</option>
-              <option value="member">Member</option>
+              {isSuperAdmin ? <option value="member">Member</option> : null}
               <option value="admin">Admin</option>
               <option value="super_admin">Super Admin</option>
             </select>
@@ -503,6 +503,7 @@ function StatusBadge({ status }: { status: AccountStatus }) {
     active: 'bg-emerald-50 text-emerald-700 border-emerald-200',
     suspended: 'bg-rose-50 text-rose-700 border-rose-200',
     pending_verification: 'bg-amber-50 text-amber-700 border-amber-200',
+    deleted: 'bg-slate-100 text-slate-600 border-slate-300',
   };
   return (
     <span

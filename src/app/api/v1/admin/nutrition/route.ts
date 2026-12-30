@@ -1,14 +1,9 @@
-import { createUnimplementedRouteHandlers } from '@/lib/api-handlers/stubs.handlers';
+import { createCmsHandlers } from '@/lib/api-handlers/cms.handlers';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-const handlers = createUnimplementedRouteHandlers({
-  groupName: 'Admin business domain management',
-  scheduledStage: 'Phase 2',
-  requireAuth: true,
-  allowedRoles: ['admin', 'super_admin'],
-});
-export const GET = handlers.GET;
-export const POST = handlers.POST;
+const handlers = createCmsHandlers();
+export const GET = handlers.listNutritionGuides;
+export const POST = handlers.createNutritionGuide;
 export const OPTIONS = handlers.OPTIONS;

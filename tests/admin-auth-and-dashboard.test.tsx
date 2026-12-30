@@ -269,6 +269,44 @@ describe('Gymmy Admin Authentication & Dashboard Integration', () => {
       expect(screen.getByText('No audit events yet')).toBeInTheDocument();
     });
 
+    it('renders server-provided runtime badge without hardcoded gymmy_dev in production', async () => {
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = String(input);
+        if (url === '/api/v1/auth/me') {
+          return okJson({
+            user: SUPER_ADMIN_USER,
+            runtime: { environment: 'production', databaseLabel: 'Production MongoDB' },
+          });
+        }
+        if (url === '/api/v1/admin/overview') {
+          return okJson({
+            metrics: {
+              totalUsers: 1,
+              activeUsers: 1,
+              suspendedUsers: 0,
+              pendingVerificationUsers: 0,
+              activeSessionsCount: 1,
+              roles: { member: 0, admin: 0, super_admin: 1 },
+            },
+            recentActivity: [],
+            unsupportedModules: {
+              subscriptions: { available: false, scheduledPhase: 'Phase 2' },
+              payments: { available: false, scheduledPhase: 'Phase 2' },
+              trials: { available: false, scheduledPhase: 'Phase 2' },
+              programs: { available: false, scheduledPhase: 'Phase 2' },
+            },
+          });
+        }
+        return errJson(404, 'NOT_FOUND', 'Unknown');
+      });
+
+      renderWithProviders(<AdminOverviewPage />);
+
+      const badge = await screen.findByTestId('runtime-env-badge');
+      expect(badge).toHaveTextContent('Environment: production');
+      expect(badge.textContent).not.toContain('gymmy_dev');
+    });
+
     it('renders Users management with super_admin create gating and status confirmation dialog', async () => {
       mockPathname = '/admin/users';
       setCsrfMemoryToken('csrf-users-token');

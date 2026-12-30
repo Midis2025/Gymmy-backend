@@ -19,9 +19,11 @@ import {
 } from '@/lib/validation/auth.validation';
 import { RefreshRecoveryRepository } from '@/repositories/refresh-recovery.repository';
 import { SessionRepository } from '@/repositories/session.repository';
+import { buildSafeRuntimeContext } from '@/services/admin.service';
 import { AuditLogService } from '@/services/audit-log.service';
 import { AuthService, type EmailVerificationHook } from '@/services/auth.service';
 import { EmailService } from '@/services/email.service';
+import { EntitlementService } from '@/services/entitlement.service';
 import {
   inspectExistingSuperAdminState,
   provisionInitialSuperAdminFromWeb,
@@ -180,7 +182,16 @@ export function createAuthHandlers(overrides: AuthHandlerOverrides = {}) {
       const input = registerSchema.parse(body);
       const authService = getAuthService(env, logger, overrides.verificationHook);
       const result = await authService.register(input, meta);
-      return nextSuccess(requestId, 201, result);
+      const res = nextSuccess(requestId, 201, {
+        user: result.user,
+        verificationRequired: result.verificationRequired,
+        restrictedSession: result.restrictedSession,
+        csrfToken: result.tokens.csrfToken,
+        ...(result.emailDelivery ? { emailDelivery: result.emailDelivery } : {}),
+      });
+      setAuthCookies(res, env, result.tokens);
+      res.headers.set('X-CSRF-Token', result.tokens.csrfToken);
+      return res;
     },
   );
 
@@ -285,7 +296,9 @@ export function createAuthHandlers(overrides: AuthHandlerOverrides = {}) {
 
       const res = nextSuccess(requestId, 200, {
         user: result.user,
+        restrictedSession: Boolean(result.restrictedSession),
         csrfToken: result.tokens.csrfToken,
+        ...(result.user.role !== 'member' ? { runtime: buildSafeRuntimeContext(env) } : {}),
       });
       setAuthCookies(res, env, result.tokens);
       res.headers.set('X-CSRF-Token', result.tokens.csrfToken);
@@ -314,6 +327,9 @@ export function createAuthHandlers(overrides: AuthHandlerOverrides = {}) {
         const result = await authService.refresh(rawRefreshToken, meta, { idempotencyKey });
         const res = nextSuccess(requestId, 200, {
           user: result.user,
+          restrictedSession:
+            result.user.role === 'member' &&
+            (result.user.accountStatus === 'pending_verification' || !result.user.emailVerified),
           csrfToken: result.tokens.csrfToken,
         });
         setAuthCookies(res, env, result.tokens);
@@ -389,7 +405,9 @@ export function createAuthHandlers(overrides: AuthHandlerOverrides = {}) {
 
       const res = nextSuccess(requestId, 200, {
         user: result.user,
+        restrictedSession: Boolean(result.restrictedSession),
         csrfToken: result.tokens.csrfToken,
+        ...(result.user.role !== 'member' ? { runtime: buildSafeRuntimeContext(env) } : {}),
       });
       setAuthCookies(res, env, result.tokens);
       res.headers.set('X-CSRF-Token', result.tokens.csrfToken);
@@ -404,8 +422,57 @@ export function createAuthHandlers(overrides: AuthHandlerOverrides = {}) {
       envOverride: overrides.env,
       loggerOverride: overrides.logger,
     },
-    ({ requestId, auth }) => {
-      return nextSuccess(requestId, 200, { user: auth?.user });
+    async ({ requestId, env, auth }) => {
+      if (!auth) {
+        throw new AppError(401, 'AUTHENTICATION_REQUIRED', 'Authentication is required.');
+      }
+      const entitlementService = new EntitlementService();
+      const resolved = await entitlementService.resolveForUser(auth.userId);
+      return nextSuccess(requestId, 200, {
+        user: auth.user,
+        entitlement: resolved.snapshot,
+        ...(auth.role !== 'member' ? { runtime: buildSafeRuntimeContext(env) } : {}),
+      });
+    },
+  );
+
+  const listSessions = createApiHandler(
+    {
+      requireDb: true,
+      requireAuth: true,
+      envOverride: overrides.env,
+      loggerOverride: overrides.logger,
+    },
+    async ({ requestId, env, logger, auth }) => {
+      if (!auth) {
+        throw new AppError(401, 'AUTHENTICATION_REQUIRED', 'Authentication is required.');
+      }
+      const authService = getAuthService(env, logger, overrides.verificationHook);
+      const sessions = await authService.listSessions(auth.userId, auth.sessionId);
+      return nextSuccess(requestId, 200, { sessions });
+    },
+  );
+
+  const revokeSession = createApiHandler(
+    {
+      requireDb: true,
+      requireAuth: true,
+      csrfMode: 'auto',
+      envOverride: overrides.env,
+      loggerOverride: overrides.logger,
+    },
+    async ({ requestId, env, logger, auth, params, meta }) => {
+      if (!auth) {
+        throw new AppError(401, 'AUTHENTICATION_REQUIRED', 'Authentication is required.');
+      }
+      const sessionId = params.sessionId ?? '';
+      const authService = getAuthService(env, logger, overrides.verificationHook);
+      const result = await authService.revokeSession(auth.userId, sessionId, meta);
+      const res = nextSuccess(requestId, 200, result);
+      if (sessionId === auth.sessionId) {
+        clearAuthCookies(res, env);
+      }
+      return res;
     },
   );
 
@@ -425,5 +492,7 @@ export function createAuthHandlers(overrides: AuthHandlerOverrides = {}) {
     logoutAll,
     changePassword,
     me,
+    listSessions,
+    revokeSession,
   };
 }

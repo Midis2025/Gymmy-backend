@@ -41,6 +41,70 @@ export interface SendPasswordChangedNotificationInput {
   idempotencyKey?: string;
 }
 
+export interface SendEmailChangeVerificationInput {
+  toEmail: string;
+  toName: string;
+  rawToken: string;
+  expiresAt: Date;
+  idempotencyKey?: string;
+}
+
+export interface SendAccountDeletedNotificationInput {
+  toEmail: string;
+  toName: string;
+  occurredAt: Date;
+  idempotencyKey?: string;
+}
+
+export interface SendEnquiryAcknowledgementInput {
+  toEmail: string;
+  toName: string;
+  reference: string;
+  idempotencyKey: string;
+}
+
+export interface SendEnquiryAdminNotificationInput {
+  toEmail: string;
+  toName: string;
+  reference: string;
+  enquiryType: string;
+  subject: string;
+  idempotencyKey: string;
+}
+
+export interface SendEnquiryAssignmentInput {
+  toEmail: string;
+  toName: string;
+  reference: string;
+  subject: string;
+  assignedByName: string;
+  idempotencyKey: string;
+}
+
+export interface SendEnquiryFollowUpReminderInput {
+  toEmail: string;
+  toName: string;
+  reference: string;
+  subject: string;
+  followUpAt: Date;
+  idempotencyKey: string;
+}
+
+export interface SendEnquiryResolutionInput {
+  toEmail: string;
+  toName: string;
+  reference: string;
+  idempotencyKey: string;
+}
+
+/** Footer for mail that goes to staff, not to a member of the public. */
+const STAFF_FOOTER_NOTICE =
+  'This notification was sent to a Gymmy administrator. The enquiry itself is readable only in the admin dashboard.';
+
+/** Footer for the resolution notice sent to a submitter. */
+const RESOLUTION_FOOTER_NOTICE =
+  'This message confirms the status of an enquiry you submitted. No account or subscription has been changed.';
+
 interface EmailTemplateContent {
   subject: string;
   html: string;
@@ -52,8 +116,15 @@ interface DispatchEmailRequest {
     | 'admin_invitation'
     | 'email_verification'
     | 'resend_verification'
+    | 'email_change_verification'
     | 'password_reset'
-    | 'password_changed_notification';
+    | 'password_changed_notification'
+    | 'account_deleted_notification'
+    | 'enquiry_acknowledgement'
+    | 'enquiry_admin_notification'
+    | 'enquiry_assignment'
+    | 'enquiry_followup_reminder'
+    | 'enquiry_resolution';
   toEmail: string;
   actionPath?: string;
   idempotencyKey?: string;
@@ -609,6 +680,274 @@ export class EmailService {
           ctaLabel: 'Sign In to Gymmy',
           ctaUrl: loginUrl,
           footerNotice,
+        }),
+      },
+    });
+  }
+
+  async sendEmailChangeVerification(
+    input: SendEmailChangeVerificationInput,
+  ): Promise<EmailDeliveryResult> {
+    const verifyPath = `/account/verify-email-change?token=${encodeURIComponent(input.rawToken)}`;
+    const verifyUrl = this.buildTrustedAppUrl(verifyPath);
+    const bodyParagraphs = [
+      'We received a request to change the email address associated with your Gymmy account.',
+      'Your existing email remains active until you confirm this new address using the link below.',
+    ];
+    const expiryNotice = `This confirmation link is valid once and expires at ${input.expiresAt.toUTCString()}.`;
+    const footerNotice =
+      'If you did not request an email address change, please change your password and review your active sessions immediately.';
+
+    return this.dispatchEmail({
+      emailType: 'email_change_verification',
+      toEmail: input.toEmail,
+      actionPath: verifyPath,
+      idempotencyKey: input.idempotencyKey,
+      template: {
+        subject: 'Confirm your new Gymmy email address',
+        html: buildBrandedEmailHtml({
+          preheader: 'Confirm your new Gymmy email address',
+          heading: 'Confirm Email Change',
+          greetingName: input.toName,
+          bodyParagraphs,
+          ctaLabel: 'Confirm New Email Address',
+          ctaUrl: verifyUrl,
+          expiryNotice,
+          footerNotice,
+        }),
+        text: buildPlainTextEmail({
+          greetingName: input.toName,
+          bodyParagraphs,
+          ctaLabel: 'Confirm New Email Address',
+          ctaUrl: verifyUrl,
+          expiryNotice,
+          footerNotice,
+        }),
+      },
+    });
+  }
+
+  async sendAccountDeletedNotification(
+    input: SendAccountDeletedNotificationInput,
+  ): Promise<EmailDeliveryResult> {
+    const bodyParagraphs = [
+      'Your Gymmy member account deletion request has been processed.',
+      `Completed at ${input.occurredAt.toUTCString()}. All active sessions have been revoked and personal profile details removed.`,
+    ];
+    const footerNotice =
+      'Legally required non-identifying financial transaction records remain preserved where applicable.';
+
+    return this.dispatchEmail({
+      emailType: 'account_deleted_notification',
+      toEmail: input.toEmail,
+      idempotencyKey: input.idempotencyKey,
+      template: {
+        subject: 'Confirmation: Your Gymmy account has been deleted',
+        html: buildBrandedEmailHtml({
+          preheader: 'Confirmation of your Gymmy account deletion',
+          heading: 'Account Deleted',
+          greetingName: input.toName,
+          bodyParagraphs,
+          footerNotice,
+        }),
+        text: buildPlainTextEmail({
+          greetingName: input.toName,
+          bodyParagraphs,
+          footerNotice,
+        }),
+      },
+    });
+  }
+  // --- enquiry correspondence (Phase 6.3) -------------------------------
+
+  /**
+   * Acknowledges a contact submission to the person who sent it.
+   *
+   * Carries a reference and nothing else of substance. It deliberately does not
+   * echo the message back: a contact form accepts an address nobody has proven
+   * belongs to the sender, so quoting the submission would turn the form into a
+   * way to send arbitrary text to a stranger's inbox over our domain.
+   */
+  async sendEnquiryAcknowledgement(
+    input: SendEnquiryAcknowledgementInput,
+  ): Promise<EmailDeliveryResult> {
+    const bodyParagraphs = [
+      'Thank you for contacting Gymmy. Your enquiry has been received and someone will be in touch.',
+      `Your reference is ${input.reference}. Please quote it in any follow-up.`,
+    ];
+    const footerNotice =
+      'If you did not contact Gymmy, you can safely ignore this message; no account or subscription has been changed.';
+
+    return this.dispatchEmail({
+      emailType: 'enquiry_acknowledgement',
+      toEmail: input.toEmail,
+      idempotencyKey: input.idempotencyKey,
+      template: {
+        subject: `We have received your enquiry (${input.reference})`,
+        html: buildBrandedEmailHtml({
+          preheader: 'We have received your enquiry',
+          heading: 'Enquiry received',
+          greetingName: input.toName,
+          bodyParagraphs,
+          footerNotice,
+        }),
+        text: buildPlainTextEmail({
+          greetingName: input.toName,
+          bodyParagraphs,
+          footerNotice,
+        }),
+      },
+    });
+  }
+
+  /**
+   * Tells the team a new enquiry arrived.
+   *
+   * Goes to a staff address, so it may name the subject. It still omits the
+   * message body and the submitter's address: whoever picks it up reads those
+   * in the admin dashboard, behind authentication, rather than from an inbox.
+   */
+  async sendEnquiryAdminNotification(
+    input: SendEnquiryAdminNotificationInput,
+  ): Promise<EmailDeliveryResult> {
+    const enquiryPath = '/admin/enquiries';
+    const enquiryUrl = this.buildTrustedAppUrl(enquiryPath);
+    const bodyParagraphs = [
+      `A new ${input.enquiryType} enquiry has been received: "${input.subject}".`,
+      `Reference ${input.reference}. Open the dashboard to read it and respond.`,
+    ];
+
+    return this.dispatchEmail({
+      emailType: 'enquiry_admin_notification',
+      toEmail: input.toEmail,
+      actionPath: enquiryPath,
+      idempotencyKey: input.idempotencyKey,
+      template: {
+        subject: `New ${input.enquiryType} enquiry (${input.reference})`,
+        html: buildBrandedEmailHtml({
+          preheader: 'A new enquiry needs triage',
+          heading: 'New enquiry received',
+          greetingName: input.toName,
+          bodyParagraphs,
+          ctaLabel: 'Open Enquiries',
+          ctaUrl: enquiryUrl,
+          footerNotice: STAFF_FOOTER_NOTICE,
+        }),
+        text: buildPlainTextEmail({
+          greetingName: input.toName,
+          bodyParagraphs,
+          ctaLabel: 'Open Enquiries',
+          ctaUrl: enquiryUrl,
+          footerNotice: STAFF_FOOTER_NOTICE,
+        }),
+      },
+    });
+  }
+
+  /** Tells an administrator an enquiry is now theirs. */
+  async sendEnquiryAssignment(input: SendEnquiryAssignmentInput): Promise<EmailDeliveryResult> {
+    const enquiryPath = '/admin/enquiries';
+    const enquiryUrl = this.buildTrustedAppUrl(enquiryPath);
+    const bodyParagraphs = [
+      `${input.assignedByName} has assigned an enquiry to you: "${input.subject}".`,
+      `Reference ${input.reference}.`,
+    ];
+
+    return this.dispatchEmail({
+      emailType: 'enquiry_assignment',
+      toEmail: input.toEmail,
+      actionPath: enquiryPath,
+      idempotencyKey: input.idempotencyKey,
+      template: {
+        subject: `An enquiry has been assigned to you (${input.reference})`,
+        html: buildBrandedEmailHtml({
+          preheader: 'An enquiry has been assigned to you',
+          heading: 'Enquiry assigned to you',
+          greetingName: input.toName,
+          bodyParagraphs,
+          ctaLabel: 'Open Enquiries',
+          ctaUrl: enquiryUrl,
+          footerNotice: STAFF_FOOTER_NOTICE,
+        }),
+        text: buildPlainTextEmail({
+          greetingName: input.toName,
+          bodyParagraphs,
+          ctaLabel: 'Open Enquiries',
+          ctaUrl: enquiryUrl,
+          footerNotice: STAFF_FOOTER_NOTICE,
+        }),
+      },
+    });
+  }
+
+  /** Reminds whoever owns an enquiry that its follow-up date has arrived. */
+  async sendEnquiryFollowUpReminder(
+    input: SendEnquiryFollowUpReminderInput,
+  ): Promise<EmailDeliveryResult> {
+    const enquiryPath = '/admin/enquiries';
+    const enquiryUrl = this.buildTrustedAppUrl(enquiryPath);
+    const bodyParagraphs = [
+      `A follow-up is due on enquiry ${input.reference}: "${input.subject}".`,
+      `It was scheduled for ${input.followUpAt.toUTCString()} and is still open.`,
+    ];
+
+    return this.dispatchEmail({
+      emailType: 'enquiry_followup_reminder',
+      toEmail: input.toEmail,
+      actionPath: enquiryPath,
+      idempotencyKey: input.idempotencyKey,
+      template: {
+        subject: `Follow-up due on enquiry ${input.reference}`,
+        html: buildBrandedEmailHtml({
+          preheader: 'A follow-up is due',
+          heading: 'Follow-up due',
+          greetingName: input.toName,
+          bodyParagraphs,
+          ctaLabel: 'Open Enquiries',
+          ctaUrl: enquiryUrl,
+          footerNotice: STAFF_FOOTER_NOTICE,
+        }),
+        text: buildPlainTextEmail({
+          greetingName: input.toName,
+          bodyParagraphs,
+          ctaLabel: 'Open Enquiries',
+          ctaUrl: enquiryUrl,
+          footerNotice: STAFF_FOOTER_NOTICE,
+        }),
+      },
+    });
+  }
+
+  /**
+   * Tells the submitter their enquiry was resolved.
+   *
+   * Carries no resolution detail. `resolutionSummary` is an internal note
+   * written for colleagues, and sending it onward would leak whatever candour
+   * it contains to the person it is about.
+   */
+  async sendEnquiryResolution(input: SendEnquiryResolutionInput): Promise<EmailDeliveryResult> {
+    const bodyParagraphs = [
+      `Your enquiry ${input.reference} has been marked as resolved.`,
+      'If the matter is not settled, reply to this message or submit a new enquiry and quote the reference above.',
+    ];
+
+    return this.dispatchEmail({
+      emailType: 'enquiry_resolution',
+      toEmail: input.toEmail,
+      idempotencyKey: input.idempotencyKey,
+      template: {
+        subject: `Your enquiry has been resolved (${input.reference})`,
+        html: buildBrandedEmailHtml({
+          preheader: 'Your enquiry has been resolved',
+          heading: 'Enquiry resolved',
+          greetingName: input.toName,
+          bodyParagraphs,
+          footerNotice: RESOLUTION_FOOTER_NOTICE,
+        }),
+        text: buildPlainTextEmail({
+          greetingName: input.toName,
+          bodyParagraphs,
+          footerNotice: RESOLUTION_FOOTER_NOTICE,
         }),
       },
     });

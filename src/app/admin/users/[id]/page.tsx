@@ -70,7 +70,7 @@ export default function AdminUserDetailPage() {
 
   const isSuperAdmin = actor?.role === 'super_admin';
   const isSelf = targetUser?.id === actor?.id;
-  const canEditProfile = Boolean(targetUser && (isSuperAdmin || targetUser.role === 'member'));
+  const canEditProfile = Boolean(targetUser && isSuperAdmin);
   const canEditRole = Boolean(
     targetUser && isSuperAdmin && targetUser.role !== 'super_admin' && !isSelf,
   );

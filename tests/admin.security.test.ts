@@ -166,6 +166,8 @@ describe('Admin API & RBAC Security Suite', () => {
         unsupportedModules: {
           subscriptions: { available: boolean };
           payments: { available: boolean };
+          pricing: { available: boolean };
+          trials: { available: boolean };
         };
       };
     };
@@ -177,20 +179,55 @@ describe('Admin API & RBAC Security Suite', () => {
     expect(body.data.metrics.activeSessionsCount).toBe(1);
     expect(body.data.metrics.roles).toEqual({ member: 3, admin: 1, super_admin: 1 });
     expect(body.data.recentActivity.length).toBeGreaterThanOrEqual(1);
-    expect(body.data.unsupportedModules.subscriptions.available).toBe(false);
-    expect(body.data.unsupportedModules.payments.available).toBe(false);
+    // Phase 6.1 built the billing consoles, so every module here now reports as
+    // available. The role boundary below is what actually protects them.
+    expect(body.data.unsupportedModules.subscriptions.available).toBe(true);
+    expect(body.data.unsupportedModules.payments.available).toBe(true);
+    expect(body.data.unsupportedModules.pricing.available).toBe(true);
+    expect(body.data.unsupportedModules.trials.available).toBe(true);
 
-    // Reserved business modules remain RBAC-guarded 501 for admin
+    // Phase 5.7 shipped the catalogue CMS: a regular admin may now read the
+    // programme back office, but publishing remains super_admin-only, and the
+    // financial stubs still enforce super_admin (OD-01).
     const programsRes = await app
       .get('/api/v1/admin/programs')
       .set('Cookie', `gymmy_access=${adminAuth.access}`);
-    expect(programsRes.status).toBe(501);
+    expect(programsRes.status).toBe(200);
+
+    const programWriteRes = await app
+      .post('/api/v1/admin/programs')
+      .set('Cookie', `gymmy_access=${adminAuth.access}; gymmy_csrf=${adminAuth.csrf}`)
+      .set('X-CSRF-Token', adminAuth.csrf)
+      .send({ title: 'Rogue Programme' });
+    expect(programWriteRes.status).toBe(403);
+
+    for (const restrictedEp of [
+      '/api/v1/admin/subscriptions',
+      '/api/v1/admin/payments',
+      '/api/v1/admin/trials',
+      '/api/v1/admin/pricing',
+    ]) {
+      const restrictedRes = await app
+        .get(restrictedEp)
+        .set('Cookie', `gymmy_access=${adminAuth.access}`);
+      expect(restrictedRes.status).toBe(403);
+    }
+
+    const superAuth = await loginAs(app, 'super@example.com');
+    // The same endpoint a regular admin is refused serves a Super Admin a real
+    // directory: the 403 above is a role boundary, not an unbuilt feature.
+    const superSubRes = await app
+      .get('/api/v1/admin/subscriptions')
+      .set('Cookie', `gymmy_access=${superAuth.access}`);
+    expect(superSubRes.status).toBe(200);
+    expect((superSubRes.body as { data: { items: unknown[] } }).data.items).toBeInstanceOf(Array);
   });
 
   it('supports search, role/status filtering, safe regex handling, pagination, and strips sensitive user fields', async () => {
     const env = createTestEnv({ MONGODB_URI: testUri });
     const app = createAgent({ env });
 
+    await seedUser({ name: 'Root Super', email: 'super.viewer@example.com', role: 'super_admin' });
     await seedUser({ name: 'Admin Viewer', email: 'viewer@example.com', role: 'admin' });
     await seedUser({ name: 'Alice Strong', email: 'alice+gym@example.com', role: 'member' });
     await seedUser({ name: 'Bob Runner', email: 'bob@example.com', role: 'member' });
@@ -202,11 +239,26 @@ describe('Admin API & RBAC Security Suite', () => {
     });
 
     const adminAuth = await loginAs(app, 'viewer@example.com');
+    const superAuth = await loginAs(app, 'super.viewer@example.com');
 
-    // Pagination & filter by role=member + status=active
+    // OD-01: Regular admin is blocked from querying members & unfiltered listing excludes members
+    const adminMemberFilter = await app
+      .get('/api/v1/admin/users?role=member')
+      .set('Cookie', `gymmy_access=${adminAuth.access}`);
+    expect(adminMemberFilter.status).toBe(403);
+
+    const adminUnfiltered = await app
+      .get('/api/v1/admin/users')
+      .set('Cookie', `gymmy_access=${adminAuth.access}`);
+    expect(adminUnfiltered.status).toBe(200);
+    const adminListedUsers = (adminUnfiltered.body as { data: { users: Array<{ role: string }> } })
+      .data.users;
+    expect(adminListedUsers.every((u) => u.role !== 'member')).toBe(true);
+
+    // Super Admin can paginate & filter role=member + status=active cleanly
     const listRes = await app
       .get('/api/v1/admin/users?role=member&status=active&page=1&limit=1&sortBy=name&sortOrder=asc')
-      .set('Cookie', `gymmy_access=${adminAuth.access}`);
+      .set('Cookie', `gymmy_access=${superAuth.access}`);
 
     expect(listRes.status).toBe(200);
     const listBody = listRes.body as {
@@ -233,7 +285,7 @@ describe('Admin API & RBAC Security Suite', () => {
     // Regex metacharacters in search query are safely escaped
     const searchRes = await app
       .get('/api/v1/admin/users?search=alice%2Bgym')
-      .set('Cookie', `gymmy_access=${adminAuth.access}`);
+      .set('Cookie', `gymmy_access=${superAuth.access}`);
     expect(searchRes.status).toBe(200);
     expect((searchRes.body as { data: { users: unknown[] } }).data.users).toHaveLength(1);
   });
@@ -323,11 +375,31 @@ describe('Admin API & RBAC Security Suite', () => {
     const createdAdminId = (superCreateAdmin.body as { data: { user: { id: string } } }).data.user
       .id;
 
-    // 3. Admin CAN suspend a member -> member sessions & access tokens are revoked IMMEDIATELY
-    const suspendMember = await app
+    // 3. OD-01: Regular admin CANNOT inspect, edit, or suspend a member; only super_admin can
+    const adminViewMember = await app
+      .get(`/api/v1/admin/users/${member._id.toString()}`)
+      .set('Cookie', `gymmy_access=${adminAuth.access}`);
+    expect(adminViewMember.status).toBe(403);
+
+    const adminEditMember = await app
+      .patch(`/api/v1/admin/users/${member._id.toString()}`)
+      .set('Cookie', `gymmy_access=${adminAuth.access}; gymmy_csrf=${adminAuth.csrf}`)
+      .set('X-CSRF-Token', adminAuth.csrf)
+      .send({ name: 'Admin Edited' });
+    expect(adminEditMember.status).toBe(403);
+
+    const adminSuspendMember = await app
       .patch(`/api/v1/admin/users/${member._id.toString()}/status`)
       .set('Cookie', `gymmy_access=${adminAuth.access}; gymmy_csrf=${adminAuth.csrf}`)
       .set('X-CSRF-Token', adminAuth.csrf)
+      .send({ accountStatus: 'suspended', reason: 'policy_violation' });
+    expect(adminSuspendMember.status).toBe(403);
+
+    // Super Admin CAN suspend a member -> member sessions & access tokens are revoked IMMEDIATELY
+    const suspendMember = await app
+      .patch(`/api/v1/admin/users/${member._id.toString()}/status`)
+      .set('Cookie', `gymmy_access=${superAuth.access}; gymmy_csrf=${superAuth.csrf}`)
+      .set('X-CSRF-Token', superAuth.csrf)
       .send({ accountStatus: 'suspended', reason: 'policy_violation' });
     expect(suspendMember.status).toBe(200);
     expect(
@@ -366,19 +438,41 @@ describe('Admin API & RBAC Security Suite', () => {
     // 6. CSRF protection enforced on admin state changes
     const missingCsrf = await app
       .patch(`/api/v1/admin/users/${member._id.toString()}/status`)
-      .set('Cookie', `gymmy_access=${adminAuth.access}; gymmy_csrf=${adminAuth.csrf}`)
+      .set('Cookie', `gymmy_access=${superAuth.access}; gymmy_csrf=${superAuth.csrf}`)
       .send({ accountStatus: 'active' });
     expect(missingCsrf.status).toBe(403);
     expect((missingCsrf.body as { error: { code: string } }).error.code).toBe('CSRF_TOKEN_INVALID');
 
-    // 7. Audit logs accessible to admin with filters & clean metadata
-    const auditRes = await app
+    // 7. Super Admin views member-targeted audit logs; regular admin cannot see member actor logs
+    const adminAuditRes = await app
       .get('/api/v1/admin/audit-logs?action=ADMIN_USER_STATUS_UPDATED')
       .set('Cookie', `gymmy_access=${adminAuth.access}`);
-    expect(auditRes.status).toBe(200);
-    const auditLogs = (auditRes.body as { data: { auditLogs: { action: string }[] } }).data
-      .auditLogs;
-    expect(auditLogs.length).toBeGreaterThanOrEqual(1);
+    expect(adminAuditRes.status).toBe(200);
+    expect((adminAuditRes.body as { data: { auditLogs: unknown[] } }).data.auditLogs).toHaveLength(
+      0,
+    );
+
+    const adminMemberLoginAudit = await app
+      .get('/api/v1/admin/audit-logs?action=AUTH_LOGIN_SUCCESS')
+      .set('Cookie', `gymmy_access=${adminAuth.access}`);
+    expect(adminMemberLoginAudit.status).toBe(200);
+    const leakedMemberActor = (
+      adminMemberLoginAudit.body as { data: { auditLogs: Array<{ actorUserId: string | null }> } }
+    ).data.auditLogs.some((l) => l.actorUserId === member._id.toString());
+    expect(leakedMemberActor).toBe(false);
+
+    const adminByMemberActor = await app
+      .get(`/api/v1/admin/audit-logs?actorUserId=${member._id.toString()}`)
+      .set('Cookie', `gymmy_access=${adminAuth.access}`);
+    expect(adminByMemberActor.status).toBe(403);
+
+    const superAuditRes = await app
+      .get('/api/v1/admin/audit-logs?action=ADMIN_USER_STATUS_UPDATED')
+      .set('Cookie', `gymmy_access=${superAuth.access}`);
+    expect(superAuditRes.status).toBe(200);
+    expect(
+      (superAuditRes.body as { data: { auditLogs: unknown[] } }).data.auditLogs.length,
+    ).toBeGreaterThanOrEqual(1);
     expect(await AuditLogModel.countDocuments({ action: 'ADMIN_USER_DELETED' })).toBe(1);
   });
 });

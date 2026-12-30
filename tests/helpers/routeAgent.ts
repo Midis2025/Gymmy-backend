@@ -1,15 +1,25 @@
 import type { Logger } from 'pino';
 import { createAdminHandlers } from '@/lib/api-handlers/admin.handlers';
 import { createAuthHandlers } from '@/lib/api-handlers/auth.handlers';
+import { createAnalyticsHandlers } from '@/lib/api-handlers/analytics.handlers';
+import { createBillingAdminHandlers } from '@/lib/api-handlers/billing-admin.handlers';
+import { createBillingHandlers } from '@/lib/api-handlers/billing.handlers';
+import { createCmsHandlers } from '@/lib/api-handlers/cms.handlers';
+import { createEnquiryHandlers } from '@/lib/api-handlers/enquiry.handlers';
+import { createMemberManagementHandlers } from '@/lib/api-handlers/member-management.handlers';
+import { createCatalogueHandlers } from '@/lib/api-handlers/catalogue.handlers';
 import { createHealthHandlers } from '@/lib/api-handlers/health.handlers';
 import { createInvitationHandlers } from '@/lib/api-handlers/invitations.handlers';
-import {
-  createNotFoundRouteHandlers,
-  createUnimplementedRouteHandlers,
-} from '@/lib/api-handlers/stubs.handlers';
+import { createMemberHandlers } from '@/lib/api-handlers/member.handlers';
+import { createNotFoundRouteHandlers } from '@/lib/api-handlers/stubs.handlers';
 import { createUserHandlers } from '@/lib/api-handlers/users.handlers';
+import { createWorkoutHandlers } from '@/lib/api-handlers/workout.handlers';
 import type { AppEnv } from '@/lib/config/env';
 import type { EmailVerificationHook } from '@/services/auth.service';
+import type { MembershipStateProvider } from '@/services/entitlement.service';
+import type { RefundProvider } from '@/services/refund.provider';
+import type { EnquiryMailService } from '@/services/enquiry-mail.service';
+import type { VerificationIssuer } from '@/services/verification-oversight.service';
 import { callRoute, type RouteHandler, type RouteResponse } from './routeClient';
 
 /**
@@ -24,6 +34,10 @@ export interface AgentOverrides {
   env?: AppEnv;
   logger?: Logger;
   verificationHook?: EmailVerificationHook;
+  membershipProvider?: MembershipStateProvider;
+  refundProvider?: RefundProvider;
+  verificationIssuer?: VerificationIssuer;
+  mailService?: EnquiryMailService;
   version?: string;
 }
 
@@ -54,28 +68,37 @@ export class RouteAgent {
   private readonly notFound: ReturnType<typeof createNotFoundRouteHandlers>;
 
   constructor(private readonly overrides: AgentOverrides = {}) {
-    const { env, logger, verificationHook, version } = overrides;
+    const {
+      env,
+      logger,
+      verificationHook,
+      membershipProvider,
+      refundProvider,
+      verificationIssuer,
+      mailService,
+      version,
+    } = overrides;
 
     const auth = createAuthHandlers({ env, logger, verificationHook });
     const admin = createAdminHandlers({ env, logger });
+    const catalogue = createCatalogueHandlers({ env, logger, membershipProvider });
+    const member = createMemberHandlers({ env, logger, membershipProvider });
     const invitations = createInvitationHandlers({ env, logger });
     const users = createUserHandlers({ env, logger });
+    const workouts = createWorkoutHandlers({ env, logger, membershipProvider });
+    const billing = createBillingHandlers({ env, logger, membershipProvider });
+    const memberAdmin = createMemberManagementHandlers({
+      env,
+      logger,
+      membershipProvider,
+      verificationIssuer,
+    });
+    const billingAdmin = createBillingAdminHandlers({ env, logger, refundProvider });
+    const analytics = createAnalyticsHandlers({ env, logger });
+    const cms = createCmsHandlers({ env, logger });
+    const enquiries = createEnquiryHandlers({ env, logger, mailService });
     const health = createHealthHandlers({ env, logger, version });
     this.notFound = createNotFoundRouteHandlers({ env, logger });
-
-    const stub = (
-      groupName: string,
-      requireAuth?: boolean,
-      roles?: readonly ('member' | 'admin' | 'super_admin')[],
-    ) =>
-      createUnimplementedRouteHandlers({
-        groupName,
-        scheduledStage: 'a later stage',
-        requireAuth,
-        allowedRoles: roles,
-        env,
-        logger,
-      });
 
     // --- health -----------------------------------------------------------
     this.add('GET', '/api/v1/health', health.GET);
@@ -96,21 +119,52 @@ export class RouteAgent {
     this.add('POST', '/api/v1/auth/change-password', auth.changePassword);
     this.add('GET', '/api/v1/auth/me', auth.me);
 
-    // --- auth stubs -------------------------------------------------------
-    for (const path of ['/api/v1/auth/sessions']) {
-      const handlers = stub('Auth');
-      this.add('GET', path, handlers.GET);
-      this.add('POST', path, handlers.POST);
-    }
+    // --- auth sessions ----------------------------------------------------
+    this.add('GET', '/api/v1/auth/sessions', auth.listSessions);
+    this.add('DELETE', '/api/v1/auth/sessions/:sessionId', auth.revokeSession);
 
     // --- users ------------------------------------------------------------
     this.add('GET', '/api/v1/users/profile', users.getProfile);
     this.add('PATCH', '/api/v1/users/profile', users.updateProfile);
-    {
-      const handlers = stub('Account', true);
-      this.add('GET', '/api/v1/users/account', handlers.GET);
-      this.add('DELETE', '/api/v1/users/account', handlers.DELETE);
-    }
+    this.add('POST', '/api/v1/users/email-change', users.requestEmailChange);
+    this.add('POST', '/api/v1/users/email-change/verify', users.verifyEmailChange);
+    this.add('DELETE', '/api/v1/users/account', users.deleteAccount);
+
+    // --- public catalogue -------------------------------------------------
+    this.add('GET', '/api/v1/programs', catalogue.listPrograms);
+    this.add('GET', '/api/v1/programs/:slug', catalogue.getProgramBySlug);
+    this.add('GET', '/api/v1/nutrition', catalogue.listNutrition);
+    this.add('GET', '/api/v1/nutrition/:slug', catalogue.getNutritionBySlug);
+
+    // --- member dashboard & enrolments ------------------------------------
+    this.add('GET', '/api/v1/member/overview', member.getOverview);
+    this.add('GET', '/api/v1/member/activity', member.listActivity);
+    this.add('GET', '/api/v1/member/enrollments', member.listEnrollments);
+    this.add('POST', '/api/v1/member/enrollments', member.createEnrollment);
+    this.add('GET', '/api/v1/member/enrollments/:enrollmentId', member.getEnrollmentById);
+    this.add('PATCH', '/api/v1/member/enrollments/:enrollmentId', member.updateEnrollment);
+    this.add('GET', '/api/v1/member/nutrition', member.listNutrition);
+    this.add('GET', '/api/v1/member/nutrition/:slug', member.getNutritionBySlug);
+
+    // --- member workouts & progress (Phase 5.5) ---------------------------
+    this.add('GET', '/api/v1/member/workouts', workouts.listWorkouts);
+    this.add('POST', '/api/v1/member/workouts', workouts.createWorkout);
+    this.add('GET', '/api/v1/member/workouts/:workoutId', workouts.getWorkoutById);
+    this.add('PATCH', '/api/v1/member/workouts/:workoutId', workouts.updateWorkout);
+    this.add('DELETE', '/api/v1/member/workouts/:workoutId', workouts.deleteWorkout);
+    this.add('POST', '/api/v1/member/program-sessions', workouts.completeProgramSession);
+    this.add('GET', '/api/v1/member/progress', workouts.getProgress);
+
+    // --- membership, trials & payments (Phase 5.6) ------------------------
+    this.add('GET', '/api/v1/membership/plans', billing.listPlans);
+    this.add('GET', '/api/v1/member/membership', billing.getMembership);
+    this.add('POST', '/api/v1/member/membership/trial', billing.startTrial);
+    this.add('POST', '/api/v1/member/membership/checkout', billing.createCheckout);
+    this.add('POST', '/api/v1/member/membership/verify', billing.verifyCheckout);
+    this.add('POST', '/api/v1/member/membership/cancel', billing.cancelSubscription);
+    this.add('GET', '/api/v1/member/payments', billing.listPayments);
+    this.add('GET', '/api/v1/member/subscriptions', billing.listSubscriptions);
+    this.add('POST', '/api/v1/webhooks/razorpay', billing.razorpayWebhook);
 
     // --- admin ------------------------------------------------------------
     this.add('GET', '/api/v1/admin/overview', admin.getOverview);
@@ -122,25 +176,85 @@ export class RouteAgent {
     this.add('PATCH', '/api/v1/admin/users/:id/status', admin.updateUserStatus);
     this.add('GET', '/api/v1/admin/audit-logs', admin.listAuditLogs);
 
+    // --- super admin member management (Phase 5.7) ------------------------
+    this.add('GET', '/api/v1/admin/members', memberAdmin.listMembers);
+    this.add('GET', '/api/v1/admin/members/analytics/overview', memberAdmin.getAnalyticsOverview);
+    this.add('GET', '/api/v1/admin/members/:memberId', memberAdmin.getMember);
+    this.add('PATCH', '/api/v1/admin/members/:memberId', memberAdmin.updateMember);
+    this.add('PATCH', '/api/v1/admin/members/:memberId/status', memberAdmin.changeMemberStatus);
+    this.add(
+      'POST',
+      '/api/v1/admin/members/:memberId/resend-verification',
+      memberAdmin.resendMemberVerification,
+    );
+    this.add(
+      'GET',
+      '/api/v1/admin/members/:memberId/enrollments',
+      memberAdmin.listMemberEnrollments,
+    );
+    this.add(
+      'GET',
+      '/api/v1/admin/members/:memberId/subscriptions',
+      memberAdmin.listMemberSubscriptions,
+    );
+    this.add('GET', '/api/v1/admin/members/:memberId/payments', memberAdmin.listMemberPayments);
+    this.add('GET', '/api/v1/admin/members/:memberId/workouts', memberAdmin.listMemberWorkouts);
+    this.add('GET', '/api/v1/admin/members/:memberId/services', memberAdmin.listMemberServices);
+    this.add('GET', '/api/v1/admin/members/:memberId/activity', memberAdmin.listMemberActivity);
+    this.add('GET', '/api/v1/admin/members/:memberId/audit-logs', memberAdmin.listMemberAuditLogs);
+    this.add('GET', '/api/v1/admin/members/:memberId/notes', memberAdmin.listMemberNotes);
+    this.add('POST', '/api/v1/admin/members/:memberId/notes', memberAdmin.createMemberNote);
+    this.add(
+      'PATCH',
+      '/api/v1/admin/members/:memberId/notes/:noteId',
+      memberAdmin.updateMemberNote,
+    );
+
+    // --- admin CMS (Phase 5.7) -------------------------------------------
+    this.add('GET', '/api/v1/admin/programs', cms.listPrograms);
+    this.add('POST', '/api/v1/admin/programs', cms.createProgram);
+    this.add('GET', '/api/v1/admin/programs/:programId', cms.getProgram);
+    this.add('PATCH', '/api/v1/admin/programs/:programId', cms.updateProgram);
+    this.add('PATCH', '/api/v1/admin/programs/:programId/status', cms.changeProgramStatus);
+    this.add('GET', '/api/v1/admin/nutrition', cms.listNutritionGuides);
+    this.add('POST', '/api/v1/admin/nutrition', cms.createNutritionGuide);
+    this.add('GET', '/api/v1/admin/nutrition/:guideId', cms.getNutritionGuide);
+    this.add('PATCH', '/api/v1/admin/nutrition/:guideId', cms.updateNutritionGuide);
+    this.add('PATCH', '/api/v1/admin/nutrition/:guideId/status', cms.changeNutritionGuideStatus);
+
+    // --- contact & enquiries (Phase 5.8) ----------------------------------
+    this.add('POST', '/api/v1/contact', enquiries.submitEnquiry);
+    this.add('GET', '/api/v1/admin/enquiries', enquiries.listEnquiries);
+    this.add('GET', '/api/v1/admin/enquiries/analytics', enquiries.getEnquiryAnalytics);
+    this.add('GET', '/api/v1/admin/enquiries/:enquiryId', enquiries.getEnquiry);
+    this.add('PATCH', '/api/v1/admin/enquiries/:enquiryId', enquiries.updateEnquiry);
+    this.add('POST', '/api/v1/admin/enquiries/:enquiryId/notes', enquiries.addEnquiryNote);
+
     // --- invitations ------------------------------------------------------
     this.add('GET', '/api/v1/admin/invitations', invitations.listInvitations);
     this.add('POST', '/api/v1/admin/invitations', invitations.createInvitation);
     this.add('POST', '/api/v1/admin/invitations/accept', invitations.acceptInvitation);
     this.add('POST', '/api/v1/admin/invitations/:id/resend', invitations.resendInvitation);
 
-    // --- admin stubs ------------------------------------------------------
-    for (const name of [
-      'nutrition',
-      'payments',
-      'pricing',
-      'programs',
-      'subscriptions',
-      'trials',
-    ]) {
-      const handlers = stub('Admin', true, ['admin', 'super_admin']);
-      this.add('GET', `/api/v1/admin/${name}`, handlers.GET);
-      this.add('POST', `/api/v1/admin/${name}`, handlers.POST);
-    }
+    // --- billing administration (Phase 6.1) --------------------------------
+    this.add('GET', '/api/v1/admin/pricing', billingAdmin.listPlans);
+    this.add('POST', '/api/v1/admin/pricing', billingAdmin.createPlan);
+    this.add('GET', '/api/v1/admin/pricing/:planId', billingAdmin.getPlan);
+    this.add('PATCH', '/api/v1/admin/pricing/:planId', billingAdmin.updatePlan);
+    this.add('PATCH', '/api/v1/admin/pricing/:planId/status', billingAdmin.changePlanStatus);
+    this.add('GET', '/api/v1/admin/subscriptions', billingAdmin.listSubscriptions);
+    this.add('GET', '/api/v1/admin/subscriptions/:subscriptionId', billingAdmin.getSubscription);
+    this.add('GET', '/api/v1/admin/payments', billingAdmin.listPayments);
+    this.add('GET', '/api/v1/admin/payments/:paymentId', billingAdmin.getPayment);
+    this.add('GET', '/api/v1/admin/refunds', billingAdmin.listRefunds);
+    this.add('POST', '/api/v1/admin/refunds', billingAdmin.createRefund);
+    this.add('PATCH', '/api/v1/admin/refunds/:refundId', billingAdmin.updateRefund);
+    this.add('GET', '/api/v1/admin/trials', billingAdmin.listTrials);
+    this.add('GET', '/api/v1/admin/billing/analytics', billingAdmin.getAnalytics);
+
+    // Phase 6.4 — platform analytics and secure CSV exports.
+    this.add('GET', '/api/v1/admin/analytics', analytics.getAnalytics);
+    this.add('GET', '/api/v1/admin/exports/:kind', analytics.exportCsv);
   }
 
   private add(method: string, path: string, handler: RouteHandler): void {
@@ -196,15 +310,9 @@ export class RouteAgent {
       params = {};
     }
 
-    const query: Record<string, string> = {};
-    parsed.searchParams.forEach((v, k) => {
-      query[k] = v;
-    });
-
     const res = await callRoute(handler, {
       method,
-      path: pathname,
-      query,
+      path: `${pathname}${parsed.search}`,
       headers: init.headers,
       params,
       ...(init.rawBody !== undefined

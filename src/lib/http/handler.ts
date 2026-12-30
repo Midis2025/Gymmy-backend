@@ -54,7 +54,7 @@ export interface ApiHandlerOptions {
   dbProbeOverride?: DatabaseProbe;
 }
 
-const BODY_METHODS = new Set(['POST', 'PUT', 'PATCH']);
+const BODY_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 interface ResolvedRuntime {
   env?: AppEnv;

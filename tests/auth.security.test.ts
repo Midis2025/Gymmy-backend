@@ -96,8 +96,12 @@ describe('Stage 4.1 Authentication & Security Integration Suite', () => {
       const body = expectSuccessEnvelope<{
         user: Record<string, unknown>;
         verificationRequired: boolean;
+        restrictedSession: boolean;
+        csrfToken: string;
       }>(res);
       expect(body.data.verificationRequired).toBe(true);
+      expect(body.data.restrictedSession).toBe(true);
+      expect(body.data.csrfToken).toBeTruthy();
       expect(body.data.user.email).toBe('jordan.patel@example.com');
       expect(body.data.user.name).toBe('Jordan Patel');
       expect(body.data.user.role).toBe('member');
@@ -247,8 +251,16 @@ describe('Stage 4.1 Authentication & Security Integration Suite', () => {
         accountStatus: 'suspended',
       });
       await createVerifiedUser({
-        email: 'pending@example.com',
+        email: 'pending.member@example.com',
         password: 'PendingPass!123',
+        role: 'member',
+        accountStatus: 'pending_verification',
+        emailVerified: false,
+      });
+      await createVerifiedUser({
+        email: 'pending.admin@example.com',
+        password: 'PendingPass!123',
+        role: 'admin',
         accountStatus: 'pending_verification',
         emailVerified: false,
       });
@@ -283,12 +295,22 @@ describe('Stage 4.1 Authentication & Security Integration Suite', () => {
       expect(suspended.status).toBe(403);
       expect(expectErrorEnvelope(suspended).error.code).toBe('ACCOUNT_SUSPENDED');
 
-      const pending = await post({
-        email: 'pending@example.com',
+      const pendingAdmin = await post({
+        email: 'pending.admin@example.com',
         password: 'PendingPass!123',
       });
-      expect(pending.status).toBe(403);
-      expect(expectErrorEnvelope(pending).error.code).toBe('EMAIL_VERIFICATION_REQUIRED');
+      expect(pendingAdmin.status).toBe(403);
+      expect(expectErrorEnvelope(pendingAdmin).error.code).toBe('EMAIL_VERIFICATION_REQUIRED');
+
+      // Phase 5.3 restricted registration model: pending_verification member gets a restricted session
+      const pendingMember = await post({
+        email: 'pending.member@example.com',
+        password: 'PendingPass!123',
+      });
+      expect(pendingMember.status).toBe(200);
+      expect(
+        expectSuccessEnvelope<{ restrictedSession: boolean }>(pendingMember).data.restrictedSession,
+      ).toBe(true);
     });
 
     it('rejects missing fields and malformed JSON, and enforces the authentication rate limit', async () => {

@@ -142,6 +142,14 @@ export function hashPasswordResetToken(rawToken: string, secret: string): string
   return createHmac('sha256', secret).update(`password-reset:v1:${rawToken}`).digest('hex');
 }
 
+export function generateEmailChangeToken(): string {
+  return randomBytes(32).toString('base64url');
+}
+
+export function hashEmailChangeToken(rawToken: string, secret: string): string {
+  return createHmac('sha256', secret).update(`email-change:v1:${rawToken}`).digest('hex');
+}
+
 export function hashAccountIdentifier(normalizedEmail: string, secret: string): string {
   return createHmac('sha256', secret).update(`acct-rl:v1:${normalizedEmail}`).digest('hex');
 }

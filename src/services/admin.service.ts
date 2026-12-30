@@ -1,7 +1,9 @@
-import { Types } from 'mongoose';
+import mongoose, { Types } from 'mongoose';
 import { hashPassword } from '@/lib/auth/password.utils';
+import type { AppEnv } from '@/lib/config/env';
 import { toAdminUserDto } from '@/lib/users/user.mapper';
 import { AppError } from '@/lib/utils/AppError';
+import { escapeRegex } from '@/lib/utils/regex';
 import type {
   CreateAdminUserInput,
   ListAdminAuditLogsQuery,
@@ -20,13 +22,24 @@ import type {
   AdminUserDto,
   AuthContext,
   PaginationMeta,
+  RuntimeContextDto,
 } from '@/types/api';
+
+export function buildSafeRuntimeContext(env: Pick<AppEnv, 'NODE_ENV'>): RuntimeContextDto {
+  if (env.NODE_ENV === 'production') {
+    return {
+      environment: 'production',
+      databaseLabel: 'Production MongoDB',
+    };
+  }
+  const dbName = mongoose.connection.db?.databaseName;
+  return {
+    environment: env.NODE_ENV,
+    databaseLabel: dbName && dbName.length > 0 ? dbName : 'Not configured',
+  };
+}
 import { AuditLogService } from './audit-log.service';
 import type { RequestMetaContext } from './auth.service';
-
-function escapeRegex(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
 
 function isDuplicateKeyError(err: unknown): boolean {
   return (
@@ -74,8 +87,35 @@ export class AdminService {
     private readonly auditService = new AuditLogService(),
   ) {}
 
-  async getOverview(): Promise<AdminOverviewDto> {
+  async getOverview(
+    actor: AuthContext,
+    env?: Pick<AppEnv, 'NODE_ENV'>,
+  ): Promise<AdminOverviewDto & { runtime?: RuntimeContextDto }> {
     const now = new Date();
+    const isSuperAdmin = actor.role === 'super_admin';
+    const recentRegFilter = isSuperAdmin
+      ? { accountStatus: { $ne: 'deleted' as const } }
+      : {
+          role: { $in: ['admin' as const, 'super_admin' as const] },
+          accountStatus: { $ne: 'deleted' as const },
+        };
+    let adminOperatorIds: Types.ObjectId[] | undefined;
+    if (!isSuperAdmin) {
+      adminOperatorIds = await UserModel.find({
+        role: { $in: ['admin' as const, 'super_admin' as const] },
+      }).distinct('_id');
+    }
+
+    const auditFilter = isSuperAdmin
+      ? {}
+      : {
+          actorUserId: { $in: adminOperatorIds ?? [] },
+          'metadata.targetRole': { $ne: 'member' },
+          'metadata.role': { $ne: 'member' },
+          'metadata.createdRole': { $ne: 'member' },
+          'metadata.deletedRole': { $ne: 'member' },
+        };
+
     const [
       totalUsers,
       activeUsers,
@@ -100,8 +140,8 @@ export class AdminService {
         revokedAt: null,
         expiresAt: { $gt: now },
       }),
-      UserModel.find({}).sort({ createdAt: -1 }).limit(5).lean(),
-      AuditLogModel.find({}).sort({ createdAt: -1 }).limit(10).lean(),
+      UserModel.find(recentRegFilter).sort({ createdAt: -1 }).limit(5).lean(),
+      AuditLogModel.find(auditFilter).sort({ createdAt: -1 }).limit(10).lean(),
     ]);
 
     return {
@@ -119,27 +159,39 @@ export class AdminService {
       },
       recentRegistrations: recentRegistrations.map(toAdminUserDto),
       recentActivity: recentLogs.map(toAdminAuditLogDto),
+      ...(env ? { runtime: buildSafeRuntimeContext(env) } : {}),
+      // Every module listed here is now implemented. The key is retained so an
+      // existing dashboard client keeps parsing, and each entry reports
+      // `available: true` rather than being silently dropped.
       unsupportedModules: {
-        subscriptions: { available: false, scheduledPhase: 'Phase 2' },
-        payments: { available: false, scheduledPhase: 'Phase 2' },
-        trials: { available: false, scheduledPhase: 'Phase 2' },
-        programs: { available: false, scheduledPhase: 'Phase 2' },
-        nutrition: { available: false, scheduledPhase: 'Phase 2' },
-        pricing: { available: false, scheduledPhase: 'Phase 2' },
+        subscriptions: { available: true, scheduledPhase: null },
+        payments: { available: true, scheduledPhase: null },
+        trials: { available: true, scheduledPhase: null },
+        programs: { available: true, scheduledPhase: null },
+        nutrition: { available: true, scheduledPhase: null },
+        pricing: { available: true, scheduledPhase: null },
       },
     };
   }
 
-  async listUsers(query: ListAdminUsersQuery): Promise<AdminUserListResult> {
+  async listUsers(actor: AuthContext, query: ListAdminUsersQuery): Promise<AdminUserListResult> {
     const filter: Record<string, unknown> = {};
     const searchTerm = query.search ?? query.q;
     const statusFilter = query.accountStatus ?? query.status;
 
-    if (query.role) {
+    if (actor.role !== 'super_admin') {
+      if (query.role === 'member') {
+        throw new AppError(403, 'FORBIDDEN', 'Only a super_admin can access member records.');
+      }
+      filter.role = query.role ?? { $in: ['admin', 'super_admin'] };
+    } else if (query.role) {
       filter.role = query.role;
     }
+
     if (statusFilter) {
       filter.accountStatus = statusFilter;
+    } else {
+      filter.accountStatus = { $ne: 'deleted' };
     }
     if (searchTerm && searchTerm.length > 0) {
       const safeRegex = new RegExp(escapeRegex(searchTerm), 'i');
@@ -171,11 +223,14 @@ export class AdminService {
     };
   }
 
-  async getUserById(rawUserId: string): Promise<AdminUserDto> {
+  async getUserById(actor: AuthContext, rawUserId: string): Promise<AdminUserDto> {
     const userId = assertValidObjectId(rawUserId);
     const user = await UserModel.findById(userId).lean();
     if (!user) {
       throw new AppError(404, 'USER_NOT_FOUND', 'User not found.');
+    }
+    if (actor.role !== 'super_admin' && user.role === 'member') {
+      throw new AppError(403, 'FORBIDDEN', 'Only a super_admin can view member records.');
     }
     return toAdminUserDto(user);
   }
@@ -245,16 +300,13 @@ export class AdminService {
 
   private assertCanModifyTarget(actor: AuthContext, target: IUser, changingRole: boolean): void {
     if (actor.role === 'admin') {
-      if (changingRole) {
-        throw new AppError(403, 'FORBIDDEN', 'Only a super_admin can modify user roles.');
-      }
-      if (target.role !== 'member') {
-        throw new AppError(
-          403,
-          'FORBIDDEN',
-          'Administrators cannot modify admin or super_admin accounts.',
-        );
-      }
+      throw new AppError(
+        403,
+        'FORBIDDEN',
+        target.role === 'member'
+          ? 'Only a super_admin can modify or change status of member accounts.'
+          : 'Administrators cannot modify admin or super_admin accounts.',
+      );
     }
 
     if (changingRole && target._id.toString() === actor.userId) {
@@ -475,7 +527,10 @@ export class AdminService {
     return { deleted: true, id: targetId.toString() };
   }
 
-  async listAuditLogs(query: ListAdminAuditLogsQuery): Promise<AdminAuditLogListResult> {
+  async listAuditLogs(
+    actor: AuthContext,
+    query: ListAdminAuditLogsQuery,
+  ): Promise<AdminAuditLogListResult> {
     const filter: Record<string, unknown> = {};
     if (query.action) {
       filter.action = query.action;
@@ -485,6 +540,47 @@ export class AdminService {
     }
     if (query.actorUserId) {
       filter.actorUserId = new Types.ObjectId(query.actorUserId);
+    }
+    if (actor.role !== 'super_admin') {
+      const restrictedActions = [
+        'USER_PROFILE_UPDATED',
+        'USER_EMAIL_CHANGE_REQUESTED',
+        'USER_EMAIL_CHANGED',
+        'USER_ACCOUNT_DELETED',
+        'USER_ACCOUNT_DELETION_FAILED',
+        'USER_ACCOUNT_DELETION_BLOCKED',
+      ];
+      const operatorIds = await UserModel.find({
+        role: { $in: ['admin' as const, 'super_admin' as const] },
+      }).distinct('_id');
+
+      if (query.actorUserId) {
+        const isOperator = operatorIds.some((id) => id.toString() === query.actorUserId);
+        if (!isOperator) {
+          throw new AppError(
+            403,
+            'FORBIDDEN',
+            'Regular administrators cannot access member audit logs.',
+          );
+        }
+      } else {
+        filter.actorUserId = { $in: operatorIds };
+      }
+
+      filter['metadata.targetRole'] = { $ne: 'member' };
+      filter['metadata.role'] = { $ne: 'member' };
+      filter['metadata.createdRole'] = { $ne: 'member' };
+      filter['metadata.deletedRole'] = { $ne: 'member' };
+      if (query.action) {
+        if (restrictedActions.includes(query.action)) {
+          return {
+            auditLogs: [],
+            pagination: { page: query.page, limit: query.limit, totalItems: 0, totalPages: 1 },
+          };
+        }
+      } else {
+        filter.action = { $nin: restrictedActions };
+      }
     }
 
     const skip = (query.page - 1) * query.limit;

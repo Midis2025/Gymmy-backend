@@ -4,7 +4,7 @@ import { verifyAccessToken } from '@/lib/auth/token.utils';
 import type { AppEnv } from '@/lib/config/env';
 import { toUserPublicDto } from '@/lib/users/user.mapper';
 import { AppError } from '@/lib/utils/AppError';
-import { UserModel, type UserRole } from '@/models/user.model';
+import { UserModel, type IUser, type UserRole } from '@/models/user.model';
 import { SessionRepository } from '@/repositories/session.repository';
 import type { AuthContext } from '@/types/api';
 
@@ -154,6 +154,36 @@ function extractAccessToken(req: NextRequest | Request, accessCookieName: string
   return null;
 }
 
+export function assertSessionAccountEligible(
+  user: Pick<IUser, 'role' | 'accountStatus' | 'emailVerified'>,
+): { restrictedMember: boolean } {
+  if (user.accountStatus === 'suspended') {
+    throw new AppError(403, 'ACCOUNT_SUSPENDED', 'Your account has been suspended.');
+  }
+
+  if (user.accountStatus === 'deleted') {
+    throw new AppError(401, 'INVALID_ACCESS_TOKEN', 'Authentication session is no longer valid.');
+  }
+
+  if (user.role === 'member' && user.accountStatus === 'pending_verification') {
+    return { restrictedMember: true };
+  }
+
+  if (user.accountStatus !== 'active') {
+    throw new AppError(403, 'ACCOUNT_INACTIVE', 'Account is not active.');
+  }
+
+  if (user.role !== 'member' && !user.emailVerified) {
+    throw new AppError(
+      403,
+      'EMAIL_VERIFICATION_REQUIRED',
+      'Please verify your email address before accessing administrator features.',
+    );
+  }
+
+  return { restrictedMember: false };
+}
+
 export async function authenticateRequest(
   req: NextRequest | Request,
   env: Pick<AppEnv, 'JWT_ACCESS_SECRET' | 'JWT_ISSUER' | 'JWT_AUDIENCE' | 'ACCESS_COOKIE_NAME'>,
@@ -171,13 +201,7 @@ export async function authenticateRequest(
     throw new AppError(401, 'INVALID_ACCESS_TOKEN', 'Authentication session is no longer valid.');
   }
 
-  if (user.accountStatus === 'suspended') {
-    throw new AppError(403, 'ACCOUNT_SUSPENDED', 'Your account has been suspended.');
-  }
-
-  if (user.accountStatus !== 'active') {
-    throw new AppError(403, 'ACCOUNT_INACTIVE', 'Account is not active.');
-  }
+  assertSessionAccountEligible(user);
 
   if (user.tokenVersion !== claims.tv) {
     throw new AppError(401, 'TOKEN_REVOKED', 'Authentication token has been invalidated.');

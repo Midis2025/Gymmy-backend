@@ -147,7 +147,7 @@ All 15 files in `tests/` are the unmodified Express tests. They import `express`
 
 ### 3.1 The request pipeline
 
-Every route file is a thin export binding to a handler factory. All cross-cutting concerns live in `createApiHandler()` ([src/lib/http/handler.ts](src/lib/http/handler.ts)), which executes in this fixed order:
+Every route file is a thin export binding to a handler factory. All cross-cutting concerns live in `createApiHandler()` ([src/lib/http/handler.ts](../../src/lib/http/handler.ts)), which executes in this fixed order:
 
 1. **Request ID** — reuse inbound `x-request-id` if it matches `^[A-Za-z0-9._-]{1,64}$`, else generate a UUID
 2. **CORS** — `validateAndBuildCorsHeaders()`; an `Origin` outside the allowlist throws `403 CORS_ORIGIN_DENIED`
@@ -215,7 +215,7 @@ Response envelope is uniform:
 4. `user.tokenVersion === claims.tv` → else `401 TOKEN_REVOKED` (global revocation)
 5. Session row still active and unexpired → else `401 SESSION_REVOKED` (per-device revocation)
 
-**Refresh** — see §6.1. **Client side** — [src/lib/api/client.ts](src/lib/api/client.ts) calls same-origin relative paths, attaches `X-CSRF-Token`, and serialises concurrent refreshes through a `navigator.locks` single-flight guard (`gymmy_admin_refresh_lock`).
+**Refresh** — see §6.1. **Client side** — [src/lib/api/client.ts](../../src/lib/api/client.ts) calls same-origin relative paths, attaches `X-CSRF-Token`, and serialises concurrent refreshes through a `navigator.locks` single-flight guard (`gymmy_admin_refresh_lock`).
 
 ---
 
@@ -235,7 +235,7 @@ No credential, password, cluster hostname, or API key appears anywhere in this r
 
 ### 4.2 Connection management
 
-[src/lib/db/database.ts](src/lib/db/database.ts) was reworked for serverless. The Express version connected once at boot; the Next.js version caches the Mongoose connection and the in-flight connect promise on `globalThis` (`__gymmyMongoCache`) so warm Vercel lambdas and Next.js hot reloads reuse one pool instead of opening a new one per invocation.
+[src/lib/db/database.ts](../../src/lib/db/database.ts) was reworked for serverless. The Express version connected once at boot; the Next.js version caches the Mongoose connection and the in-flight connect promise on `globalThis` (`__gymmyMongoCache`) so warm Vercel lambdas and Next.js hot reloads reuse one pool instead of opening a new one per invocation.
 
 Pool settings from `.env`: `maxPoolSize 10`, `minPoolSize 2`, `serverSelectionTimeoutMS 5000`, `socketTimeoutMS 20000`, `connectTimeoutMS 10000`. `autoIndex` is enabled outside production only.
 
@@ -316,7 +316,7 @@ Setup is closed on this instance, and the endpoint refuses a CSRF-less request b
 | Invite / list / resend admin invitations |   ❌   | ❌ `403` |             ✅              |
 | View audit logs                          |   ❌   |    ✅    |             ✅              |
 
-**Invariants enforced in [src/services/admin.service.ts](src/services/admin.service.ts) beyond role checks:**
+**Invariants enforced in [src/services/admin.service.ts](../../src/services/admin.service.ts) beyond role checks:**
 
 - `SELF_ACTION_FORBIDDEN` — no actor may suspend, delete, or role-change their own account
 - `LAST_SUPER_ADMIN_PROTECTED` — the final active `super_admin` cannot be suspended or deleted (counted live, not cached)

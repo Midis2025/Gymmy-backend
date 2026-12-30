@@ -1,9 +1,10 @@
 import mongoose, { Schema, type HydratedDocument, type Model, type Types } from 'mongoose';
+import { applyTestDataFields, type ITestDataMarker } from '@/lib/testdata/marker';
 
 export const USER_ROLES = ['member', 'admin', 'super_admin'] as const;
 export type UserRole = (typeof USER_ROLES)[number];
 
-export const ACCOUNT_STATUSES = ['active', 'suspended', 'pending_verification'] as const;
+export const ACCOUNT_STATUSES = ['active', 'suspended', 'pending_verification', 'deleted'] as const;
 export type AccountStatus = (typeof ACCOUNT_STATUSES)[number];
 
 export const FITNESS_LEVELS = ['Beginner', 'Intermediate', 'Advanced'] as const;
@@ -17,7 +18,7 @@ export type BootstrapState = (typeof BOOTSTRAP_STATES)[number];
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-export interface IUser {
+export interface IUser extends ITestDataMarker {
   _id: Types.ObjectId;
   name: string;
   email: string;
@@ -30,12 +31,19 @@ export interface IUser {
   passwordResetTokenHash?: string | null;
   passwordResetExpiresAt?: Date | null;
   passwordResetSentAt?: Date | null;
+  pendingEmail?: string | null;
+  pendingEmailTokenHash?: string | null;
+  pendingEmailExpiresAt?: Date | null;
+  pendingEmailSentAt?: Date | null;
+  deletedAt?: Date | null;
+  anonymizedAt?: Date | null;
   role: UserRole;
   accountStatus: AccountStatus;
   bootstrapState?: BootstrapState | null;
   fitnessLevel: FitnessLevel;
   preferredEnvironment: PreferredEnvironment;
   weeklyGoalSessions: number;
+  activeEnrollmentCount: number;
   passwordChangedAt: Date | null;
   tokenVersion: number;
   createdAt: Date;
@@ -61,6 +69,13 @@ function stripSensitiveUserFields(
   delete ret.passwordResetTokenHash;
   delete ret.passwordResetExpiresAt;
   delete ret.passwordResetSentAt;
+  delete ret.pendingEmail;
+  delete ret.pendingEmailTokenHash;
+  delete ret.pendingEmailExpiresAt;
+  delete ret.pendingEmailSentAt;
+  delete ret.deletedAt;
+  delete ret.anonymizedAt;
+  delete ret.activeEnrollmentCount;
   delete ret.__v;
   return ret;
 }
@@ -128,6 +143,40 @@ const userSchema = new Schema<IUser, UserModelType>(
       type: Date,
       default: null,
     },
+    pendingEmail: {
+      type: String,
+      trim: true,
+      lowercase: true,
+      maxlength: [254, 'Pending email must not exceed 254 characters'],
+      default: null,
+      set: (value: string | null | undefined) =>
+        typeof value === 'string' ? normalizeEmail(value) : null,
+      validate: {
+        validator: (value: string | null) => value === null || EMAIL_PATTERN.test(value),
+        message: 'Pending email must be a valid email address',
+      },
+    },
+    pendingEmailTokenHash: {
+      type: String,
+      select: false,
+      default: null,
+    },
+    pendingEmailExpiresAt: {
+      type: Date,
+      default: null,
+    },
+    pendingEmailSentAt: {
+      type: Date,
+      default: null,
+    },
+    deletedAt: {
+      type: Date,
+      default: null,
+    },
+    anonymizedAt: {
+      type: Date,
+      default: null,
+    },
     role: {
       type: String,
       required: true,
@@ -142,7 +191,7 @@ const userSchema = new Schema<IUser, UserModelType>(
       required: true,
       enum: {
         values: ACCOUNT_STATUSES,
-        message: 'Account status must be one of: active, suspended, pending_verification',
+        message: 'Account status must be one of: active, suspended, pending_verification, deleted',
       },
       default: 'pending_verification',
     },
@@ -184,6 +233,17 @@ const userSchema = new Schema<IUser, UserModelType>(
         message: 'Weekly goal must be an integer between 1 and 7',
       },
     },
+    activeEnrollmentCount: {
+      type: Number,
+      required: true,
+      default: 0,
+      min: [0, 'Active enrollment count cannot be negative'],
+      max: [3, 'Active enrollment count cannot exceed 3'],
+      validate: {
+        validator: (value: number) => Number.isInteger(value),
+        message: 'Active enrollment count must be an integer',
+      },
+    },
     passwordChangedAt: {
       type: Date,
       default: null,
@@ -214,6 +274,9 @@ userSchema.pre('validate', function normalizeUserEmail() {
   }
 });
 
+// Synthetic-data marker: server-written, immutable, never accepted from a request.
+applyTestDataFields(userSchema);
+
 userSchema.index({ role: 1, accountStatus: 1 });
 userSchema.index({ accountStatus: 1 });
 userSchema.index(
@@ -238,6 +301,14 @@ userSchema.index(
     unique: true,
     partialFilterExpression: { passwordResetTokenHash: { $type: 'string' } },
     name: 'unique_password_reset_token_hash',
+  },
+);
+userSchema.index(
+  { pendingEmailTokenHash: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { pendingEmailTokenHash: { $type: 'string' } },
+    name: 'unique_pending_email_token_hash',
   },
 );
 
