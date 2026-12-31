@@ -78,7 +78,12 @@ class RecordingRefundProvider implements RefundProvider {
   readonly isConfigured = true;
   readonly calls: string[] = [];
 
+  constructor(private readonly delayMs = 0) {}
+
   async refund(input: RefundDispatchInput): Promise<RefundDispatchResult> {
+    if (this.delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, this.delayMs));
+    }
     this.calls.push(input.providerPaymentId);
     return { ok: true, providerRefundId: `rfnd_${this.calls.length}`, providerStatus: 'processed' };
   }
@@ -448,6 +453,9 @@ describe('Phase 6.6 — full backend security audit', () => {
     });
 
     it('allows exactly one open refund per payment under concurrent requests (area 36)', async () => {
+      const slowProvider = new RecordingRefundProvider(50);
+      const concurrentAgent = createAgent({ env, refundProvider: slowProvider });
+      const concurrentSession = await login(concurrentAgent, 'root@gymmy.test');
       const payment = await PaymentModel.create({
         userId: new Types.ObjectId(memberA.userId),
         amountPaise: 39_900,
@@ -463,7 +471,7 @@ describe('Phase 6.6 — full backend security audit', () => {
 
       const attempts = await Promise.all(
         [1, 2, 3].map((n) =>
-          authed(agent, 'post', '/api/v1/admin/refunds', superAdmin).send({
+          authed(concurrentAgent, 'post', '/api/v1/admin/refunds', concurrentSession).send({
             paymentId: payment._id.toString(),
             amountPaise: 1_000,
             reason: 'member_request',
@@ -478,6 +486,7 @@ describe('Phase 6.6 — full backend security audit', () => {
       expect(refused).toHaveLength(2);
       expect(refused.every((r) => errorCode(r) === 'REFUND_ALREADY_IN_PROGRESS')).toBe(true);
       expect(await RefundRequestModel.countDocuments({})).toBe(1);
+      expect(slowProvider.calls).toHaveLength(1);
     });
 
     it('returns the original outcome for a replayed refund key rather than a second refund', async () => {

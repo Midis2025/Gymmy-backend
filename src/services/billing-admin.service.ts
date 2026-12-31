@@ -619,6 +619,34 @@ export class BillingAdminService {
       throw err;
     }
 
+    const lockedPayment = await PaymentModel.findById(paymentId).lean<LeanPayment>();
+    if (
+      !lockedPayment ||
+      (lockedPayment.status !== 'captured' && lockedPayment.status !== 'partially_refunded')
+    ) {
+      await RefundRequestModel.updateOne(
+        { _id: request._id, status: 'requested' },
+        { $set: { status: 'cancelled', processedAt: new Date() } },
+      );
+      throw new AppError(409, 'PAYMENT_NOT_REFUNDABLE', 'Only a captured payment can be refunded.');
+    }
+
+    const lockedRefundable = lockedPayment.amountPaise - lockedPayment.refundedAmountPaise;
+    if (input.amountPaise > lockedRefundable) {
+      await RefundRequestModel.updateOne(
+        { _id: request._id, status: 'requested' },
+        { $set: { status: 'cancelled', processedAt: new Date() } },
+      );
+      throw new AppError(
+        422,
+        'REFUND_AMOUNT_EXCEEDS_PAYMENT',
+        'The requested amount is greater than the remaining refundable balance.',
+        {
+          details: [{ field: 'amountPaise', message: `At most ${lockedRefundable} paise remain.` }],
+        },
+      );
+    }
+
     await this.audit.recordStrict({
       actorUserId: auth.userId,
       action: 'ADMIN_REFUND_REQUESTED',
@@ -626,7 +654,7 @@ export class BillingAdminService {
       targetId: request._id.toString(),
       metadata: {
         paymentId: paymentId.toString(),
-        memberId: payment.userId.toString(),
+        memberId: lockedPayment.userId.toString(),
         amountPaise: input.amountPaise,
         reason: input.reason,
       },
@@ -634,7 +662,7 @@ export class BillingAdminService {
       userAgent: meta.userAgent,
     });
 
-    return this.dispatchRefund(request._id, payment, input.amountPaise, auth, meta);
+    return this.dispatchRefund(request._id, lockedPayment, input.amountPaise, auth, meta);
   }
 
   /**
